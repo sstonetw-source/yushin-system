@@ -411,6 +411,12 @@ for (const width of [1280, 390, 820]) {
    assert.equal(await page.locator('#orderCreateBtn').isVisible(),false);
    await switchRole('admin');
    await page.locator('#quote-system.active').waitFor({state:'visible'});
+    const recovery=page.locator('#quoteDraftChoice');
+    await recovery.waitFor({state:'visible'});
+    assert.equal(await page.locator('#quoteEditingBanner').isVisible(),false);
+    assert.equal(await page.locator('#quoteRemarks').inputValue(),'');
+    await recovery.getByRole('button',{name:'繼續編輯'}).click();
+    assert.equal(await recovery.isVisible(),false);
    assert.equal(await page.locator('#quoteEditingNumber').textContent(),'YS-ROLE-FIXTURE');
    assert.equal(await page.locator('#quoteRemarks').inputValue(),'Unsaved administrator edit');
    await siteLogout(page);
