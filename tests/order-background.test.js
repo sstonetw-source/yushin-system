@@ -132,6 +132,10 @@ test('quote product matching and later quick-create matching preserve the agreed
  assert.match(a.node('orderProductCheckStatus').innerHTML,/已建檔/);
  delete a.node('orderItemCode').dataset.preserveOrderPriceCode;
  await a.c.window.onOrderItemCodeChange(a.node('orderItemCode'));
+ assert.equal(a.node('orderUnitPrice').value,'125','rechecking the same confirmed item preserves its saved price');
+ delete a.node('orderItemCode').dataset.productCheckStatus;
+ a.c.window._orderModalProductId='';
+ await a.c.window.onOrderItemCodeChange(a.node('orderItemCode'));
  assert.equal(a.node('orderUnitPrice').value,999,'ordinary new-product selection still fills the list price');
 });
 

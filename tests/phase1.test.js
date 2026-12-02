@@ -954,7 +954,7 @@ test('phase 2 documents link to productId while retaining historical snapshots',
     assert.match(appSource, /data\.productId = priceMatch\.productId/);
     assert.match(appSource, /productId:sourceItem\.productId\|\|priceMatch\?\.productId/);
     assert.match(appSource, /data\.supplier = priceMatch\.supplier/);
-    assert.match(appSource, /data\.spec = priceMatch\.spec/);
+    assert.match(appSource, /data\.spec = firstItem\.spec \|\| priceMatch\.spec/);
 });
 
 test('phase 2 Product Import supports normalized fields, cost split and preview', () => {
@@ -1410,12 +1410,12 @@ test('permission routing includes Product Forecast and Inventory workspaces', ()
 });
 
 
-test('shared Customer Master is persisted and legacy order Unit is retired', () => {
+test('shared Customer Master is persisted and order unit is a product snapshot', () => {
     assert.match(appSource, /function customerIdForName/);
     assert.match(appSource, /function syncCustomerMaster/);
     assert.match(appSource, /customerId:/);
-    assert.doesNotMatch(appSource, /document\.getElementById\('orderUnit'\)/);
-    assert.doesNotMatch(indexSource, /id="orderUnit"/);
+    assert.match(appSource, /item\.unit=document\.getElementById\('orderUnit'\)/);
+    assert.match(indexSource, /<input type="hidden" id="orderUnit"/);
 });
 
 test('inventory UI exposes reservation and pending-item detail without duplicate HTML ids', () => {
@@ -1607,7 +1607,7 @@ test('Forecast basic edits preserve Stage and status for the progress workflow',
 test('quote optional-field preferences belong to the customer name before the invoice title', () => {
     assert.match(appSource, /function quotePreferenceCustomerName\(\)/);
     assert.match(appSource, /document\.getElementById\('ordererName'\)\?\.value[\s\S]*document\.getElementById\('clientName'\)\?\.value/);
-    assert.match(indexSource, /id="clientName"[^>]+onchange="applyCurrentQuoteCustomerPreferences\(\)"/);
+    assert.match(indexSource, /id="quoteTitleChoices"/);
     assert.match(indexSource, /id="ordererName"[^>]+onchange="applyCurrentQuoteCustomerPreferences\(\)"/);
     const exportStart = appSource.indexOf('window.exportCurrentQuotePdf = async function()');
     const exportEnd = appSource.indexOf('\n};', exportStart) + 3;
@@ -2127,18 +2127,19 @@ test('Forecast list queries have production composite indexes for every ownershi
 });
 
 
-test('new order modal has no manual draft UI or typing autosave, while save retry recovery remains', () => {
-  assert.doesNotMatch(indexSource,/orderDraftStatus|restoreOrderDraftBtn|clearOrderDraftBtn|恢復草稿|清除草稿/);
+test('new order offers unsent drafts separately from fixed-ID retry recovery', () => {
+  assert.match(indexSource,/orderUnsentDraftChoice/);
+  assert.match(indexSource,/orderDraftRecoveryBanner/);
   assert.doesNotMatch(appSource,/scheduleOrderDraftSave/);
   assert.doesNotMatch(appSource,/新增訂單（已恢復草稿）/);
-  assert.match(appSource,/function saveOrderDraft\(\)/);
+  assert.match(appSource,/function saveOrderDraft\(\{pending = false\}/);
   assert.match(appSource,/readOrderDraft\(\)/);
   assert.match(appSource,/可重試的訂單|恢復未完成|pendingOrderCreateKey/);
   assert.doesNotMatch(appSource,/if\(localStorage\.getItem\(pendingOrderCreateKey\(\)\) && readOrderDraft\(\)\) restoreSavedOrderDraft\(\);/);
   const saveStart=appSource.indexOf('window.saveNewOrder');
   const saveEnd=appSource.indexOf('// 匯出指定日期區間',saveStart);
   const saveFlow=appSource.slice(saveStart,saveEnd);
-  assert.match(saveFlow,/saveOrderDraft\(\);/);
+  assert.match(saveFlow,/saveOrderDraft\(\{pending:true\}\);/);
   assert.match(saveFlow,/localStorage\.removeItem\(savedDraftKey\)/);
   assert.match(saveFlow,/localStorage\.removeItem\(savedPendingKey\)/);
 });
@@ -2535,12 +2536,12 @@ test('product save buttons show feedback during duplicate checks', () => {
 
 
 test('customer preference and inventory detail reads are bounded', () => {
-    assert.match(appSource,/客戶估價偏好/);
+    assert.match(appSource,/readSalesFormCustomer/);
     assert.match(appSource,/庫存預留明細/);
 
     const preferenceStart=appSource.indexOf('window.applyCustomerQuotePreferences = async function');
     const preferenceEnd=appSource.indexOf('\nwindow.addQuoteCustomField',preferenceStart);
-    assert.match(appSource.slice(preferenceStart,preferenceEnd),/firestoreReadWithTimeout/);
+    assert.match(appSource.slice(preferenceStart,preferenceEnd),/readSalesFormCustomer\(customerId\)/);
 
     const reservationStart=appSource.indexOf('window.openInventoryReservationDetails = async function');
     const reservationEnd=appSource.indexOf('\nwindow.closeInventoryReservationDetails',reservationStart);
@@ -2698,7 +2699,7 @@ test('quote form loads staff only for roles that need owner selection', () => {
     const source=appSource.slice(start,end);
     assert.match(source,/currentUserRole === 'admin' \|\| currentUserRole === 'purchaser'/);
     assert.match(source,/ensureSalesListLoaded\(\)/);
-    assert.match(source,/else \{[\s\S]*?populateSalesDropdown\(!draft\)/);
+    assert.match(source,/else \{[\s\S]*?populateSalesDropdown\(!pendingQuoteDraftChoice\)/);
 
     const selectorStart=appSource.indexOf('function populateSalesDropdown(');
     const selectorEnd=appSource.indexOf('function updateSalesPhoneDisplay',selectorStart);
@@ -2844,7 +2845,7 @@ test('new quote persistence cannot overwrite an existing quote number', () => {
     assert.match(source,/snapshot\.exists && !updatingExisting/);
     assert.match(source,/quote-number-conflict/);
     assert.match(source,/transaction\.set\(quoteRef, quoteData, \{ merge: true \}\)/);
-    assert.match(source,/setQuoteEditingContext\(quoteData\.quoteNo\)/);
+    assert.match(source,/finishQuoteDraftSave\?\.\(quoteData\)/);
 });
 
 test('first quote PDF waits for safe quote creation before rendering', () => {
@@ -3063,7 +3064,7 @@ test('high frequency lookup reads are bounded', () => {
     assert.match(appSource,/firestoreReadWithTimeout\([\s\S]*?db\.collection\('products'\)\.doc\(productId\)\.get\(\), '讀取產品主檔'/);
     assert.match(appSource,/firestoreReadWithTimeout\([\s\S]*?db\.collection\('quotes'\)\.doc\(forecast\.sourceId\)\.get\(\)[\s\S]*?'Forecast 來源估價單'/);
     assert.match(appSource,/firestoreReadWithTimeout\([\s\S]*?db\.collection\('customers'\)[\s\S]*?\.limit\(20\)[\s\S]*?'客戶主檔建議'/);
-    assert.match(appSource,/firestoreReadWithTimeout\([\s\S]*?db\.collection\('customers'\)\.doc\(customerId\)\.get\(\)[\s\S]*?'客戶估價偏好'/);
+    assert.match(appSource,/firestoreReadWithTimeout\([\s\S]*?db\.collection\('customers'\)\.doc\(customerId\)\.get\(\)[\s\S]*?'客戶主檔'/);
 });
 
 
@@ -4861,11 +4862,11 @@ test('Product Master and Product Import use active Brand Master brands', () => {
 });
 
 
-test('internal orders keep company only as source metadata and do not restrict brands', () => {
+test('internal orders retain source or selected company and do not restrict brands', () => {
     const start=appSource.indexOf('window.saveNewOrder = function()');
     const end=appSource.indexOf('\n};',start)+3;
     const source=appSource.slice(start,end);
-    assert.match(source,/company: window\._orderModalQuoteContext\?\.company \|\| ''/);
+    assert.match(source,/company: window\._orderModalQuoteContext\?\.company \|\| orderEntryCompany\(\)/);
     assert.doesNotMatch(source,/isCompanyBrandAllowed\(/);
     assert.doesNotMatch(source,/不能使用目前公司抬頭建立訂單/);
 });
@@ -5326,11 +5327,11 @@ test('slow admin opens show immediate button feedback', () => {
 
 test('customer suggestions stay bounded while full Customer Master remains lazy-searchable', () => {
     const start = appSource.indexOf('function populateOrderCustomerSuggestions()');
-    const end = appSource.indexOf('const RECENT_CUSTOMERS_STORAGE_KEY', start);
+    const end = appSource.indexOf('window.reorderAfterReturn', start);
     const source = appSource.slice(start, end);
-    assert.match(source, /ordersCache\.slice\(0, 20\)/);
-    assert.match(source, /equipmentList\.slice\(0, 20\)/);
-    assert.match(source, /myQuotesCache\.slice\(0, 20\)/);
+    assert.match(source, /getRecentCustomerNames\(\)/);
+    assert.doesNotMatch(source, /equipmentList/);
+    assert.doesNotMatch(source, /myQuotesCache/);
     assert.doesNotMatch(source, /ordersCache\.map\(/);
     assert.doesNotMatch(source, /querySelectorAll\('#clientList option'\)/);
     assert.match(appSource, /queueCustomerMasterSuggestions/);

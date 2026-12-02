@@ -8,9 +8,9 @@
   const api={addresses,salespersonPlan,editableItem};root.YushinDeliverySettings=api;
   if(typeof module==='object'&&module.exports)module.exports=api;
   if(typeof document==='undefined')return;
-  const $=id=>document.getElementById(id);let customerGeneration=0,customerRows=[],customerKey='',changed=false,profileUid='';
+  const $=id=>document.getElementById(id);let customerGeneration=0,customerRows=[],customerKey='',changed=false,profileUid='',customerModeApplied=false;
   let customerAddressSaving=false;
-  root.resetDeliverySettings=function(){customerGeneration++;customerRows=[];customerKey='';changed=false;profileUid='';personalActor=null;$('deliverySettingsOverlay')?.remove();};
+  root.resetDeliverySettings=function(){customerGeneration++;customerRows=[];customerKey='';changed=false;profileUid='';customerModeApplied=false;personalActor=null;$('deliverySettingsOverlay')?.remove();};
   const previousSet=root.setOrderShippingInstructions;
   const owner=()=>salesList.find(s=>s.uid===(['admin','purchaser'].includes(currentUserRole)?$('orderOwnerUid')?.value:currentUser?.uid));
   function replaceRecipient(p){for(const key of ['contact','phone','address'])if($('orderShipping'+key[0].toUpperCase()+key.slice(1)))$('orderShipping'+key[0].toUpperCase()+key.slice(1)).value=p[key]||'';}
@@ -25,7 +25,7 @@
     host.oninput=e=>{if(e.target.id!=='orderCustomerAddress')changed=true;};
     root.orderDeliveryChoiceChanged(false);
   }
-  root.setOrderShippingInstructions=function(value={}){customerGeneration++;customerRows=[];customerKey='';changed=Object.keys(value).length>0;previousSet(value);controls(root.YushinWarehouseLogistics.plan(value));};
+  root.setOrderShippingInstructions=function(value={}){customerModeApplied=false;customerGeneration++;customerRows=[];customerKey='';changed=Object.keys(value).length>0;previousSet(value);controls(root.YushinWarehouseLogistics.plan(value));};
   root.orderShippingInstructions=function(){
     const p={};for(const key of ['contact','phone','address','notes'])p[key]=$('orderShipping'+key[0].toUpperCase()+key.slice(1))?.value||'';
     p.mode=$('orderShippingMode')?.value||'';p.warehouseId=p.mode==='PICKUP'?defaultWarehouse()?.id||'':'';
@@ -38,7 +38,7 @@
     const remember=$('orderCustomerAddress')?.closest('.delivery-choice-row')?.querySelector('div');if(remember)remember.style.display=customer?'':'none';
     $('orderAddressStatus')?.style.setProperty('display',customer?'':'none');
     for(const key of ['Contact','Phone','Address'])$('orderShipping'+key)?.closest('label').style.setProperty('display',pickup?'none':'');
-    if(fill){customerGeneration++;changed=true;if(customer){replaceRecipient({});root.loadOrderCustomerAddresses();}else{const p=salespersonPlan(owner(),defaultWarehouse()?.id||'');const d=owner()?.deliveryDefaults||{};replaceRecipient(mode==='SALES_SHIP'?{...p,address:d.address||''}:{});$('orderShippingWarehouse').value=defaultWarehouse()?.id||'';}}
+    if(fill){customerModeApplied=false;customerGeneration++;changed=true;if(customer){replaceRecipient({});root.loadOrderCustomerAddresses();}else{const p=salespersonPlan(owner(),defaultWarehouse()?.id||'');const d=owner()?.deliveryDefaults||{};replaceRecipient(mode==='SALES_SHIP'?{...p,address:d.address||''}:{});$('orderShippingWarehouse').value=defaultWarehouse()?.id||'';}}
   };
   root.initializeOrderDeliveryDefaults=function(existing){
     if((existing&&Object.keys(existing).length)||changed||(['admin','purchaser'].includes(currentUserRole)&&!owner()))return;const p=salespersonPlan(owner(),defaultWarehouse()?.id||'');previousSet(p);controls(root.YushinWarehouseLogistics.plan(p));changed=false;
@@ -55,17 +55,42 @@
     const p=person?{...defaults,...(mode==='SALES_SHIP'?{mode,warehouseId:'',address:person.deliveryDefaults?.address||''}:{})}:{};
     previousSet(p);controls(root.YushinWarehouseLogistics.plan(p));changed=true;
   };
-  root.orderDeliveryCustomerTyping=function(){customerGeneration++;customerRows=[];customerKey='';if($('orderCustomerAddress'))$('orderCustomerAddress').innerHTML='<option value="">本次自行填寫</option>';if($('orderShippingMode')?.value==='CUSTOMER_SHIP')replaceRecipient({});if($('orderAddressStatus'))$('orderAddressStatus').textContent='選定客戶後讀取常用地址。';};
-  root.loadOrderCustomerAddresses=async function(){
-    const name=$('orderCustomer')?.value.trim();if(!name)return;const key=customerIdForName(name),generation=++customerGeneration,uid=currentUser?.uid;
+  root.orderDeliveryCustomerTyping=function(){
+    customerGeneration++;customerRows=[];customerKey='';
+    if(customerModeApplied&&$('orderFulfillmentType')?.value!=='DIRECT_SHIP'){
+      const fallback=salespersonPlan(owner(),defaultWarehouse()?.id||'');
+      $('orderShippingMode').value=fallback.mode;replaceRecipient(fallback);
+      root.orderDeliveryChoiceChanged(false);
+    }
+    customerModeApplied=false;
+    if($('orderCustomerAddress'))$('orderCustomerAddress').innerHTML='<option value="">本次自行填寫</option>';if($('orderShippingMode')?.value==='CUSTOMER_SHIP')replaceRecipient({});if($('orderAddressStatus'))$('orderAddressStatus').textContent='選定客戶後讀取常用地址。';};
+  root.loadOrderCustomerAddresses=async function({applyMode=false, master}={}){
+    const name=$('orderCustomer')?.value.trim();if(!name||!$('orderAddressStatus'))return;
+    const key=customerIdForName(name),generation=++customerGeneration,uid=currentUser?.uid;
     const fingerprint=JSON.stringify(root.orderShippingInstructions());$('orderAddressStatus').textContent='讀取常用地址…';
-    try{const snap=await firestoreReadWithTimeout(db.collection('customers').doc(key).get(),'客戶收件地址');
+    try{
+      let data;
+      if(master||root.readSalesFormCustomer)data=await (master||root.readSalesFormCustomer(key));
+      else {const snap=await firestoreReadWithTimeout(db.collection('customers').doc(key).get(),'客戶收件地址');data=snap.exists?snap.data():{};}
       if(generation!==customerGeneration||uid!==currentUser?.uid||key!==customerIdForName($('orderCustomer')?.value||''))return;
-      const data=snap.exists?snap.data():{};customerRows=data.active!==false?addresses(data.shippingAddresses):[];customerKey=key;
+      customerRows=data.active!==false?addresses(data.shippingAddresses):[];customerKey=key;
       renderCustomerAddresses();
-      if($('orderShippingMode').value==='CUSTOMER_SHIP'&&fingerprint===JSON.stringify(root.orderShippingInstructions())&&!['contact','phone','address'].some(key=>root.orderShippingInstructions()[key])){const preferred=customerRows.find(a=>a.id===data.defaultShippingAddressId);if(preferred){$('orderCustomerAddress').value=preferred.id;replaceRecipient(preferred);}}
+      const plan=root.orderShippingInstructions();
+      const mode=data.defaultDeliveryMode||data.deliveryDefaults?.mode;
+      if(fingerprint===JSON.stringify(plan)){
+        if(applyMode&&$('orderFulfillmentType')?.value!=='DIRECT_SHIP'&&['PICKUP','CUSTOMER_SHIP','SALES_SHIP'].includes(mode)){
+          $('orderShippingMode').value=mode;
+          root.orderDeliveryChoiceChanged(false);
+          replaceRecipient(mode==='SALES_SHIP'?salespersonPlan(owner(),defaultWarehouse()?.id||''):{});
+          changed=true;customerModeApplied=true;
+        }
+        if($('orderShippingMode').value==='CUSTOMER_SHIP'&&!['contact','phone','address'].some(key=>root.orderShippingInstructions()[key])){
+          const preferred=customerRows.find(a=>a.id===data.defaultShippingAddressId);
+          if(preferred){$('orderCustomerAddress').value=preferred.id;replaceRecipient(preferred);}
+        }
+      }
       $('orderAddressStatus').textContent=customerRows.length?'修改本次地址不會覆蓋常用地址。':'此客戶尚無常用地址，可填寫後按「加入常用地址」。';
-    }catch(err){if(generation===customerGeneration)$('orderAddressStatus').textContent='常用地址讀取失敗：'+err.message+'；可自行填寫本次地址。';}
+    }catch(err){if(generation===customerGeneration&&$('orderAddressStatus'))$('orderAddressStatus').textContent='常用地址讀取失敗：'+err.message+'；可自行填寫本次地址。';}
   };
   root.selectOrderCustomerAddress=function(id){const a=customerRows.find(x=>x.id===id);if(a)replaceRecipient(a);changed=true;customerGeneration++;};
   async function saveAddress(button,setDefault){
@@ -95,6 +120,7 @@
       });
       if(generation!==customerGeneration||uid!==currentUser?.uid||key!==customerIdForName($('orderCustomer')?.value||'')||$('orderShippingMode')?.value!=='CUSTOMER_SHIP')return;
       customerGeneration++;
+      root.invalidateSalesFormCustomer?.(key);
       customerRows=rows;
       customerKey=key;
       renderCustomerAddresses();

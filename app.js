@@ -454,6 +454,7 @@ window.addEventListener('DOMContentLoaded', () => {
     document.addEventListener('input', blockReadonlyEdit, true);
 
     window.initializeWorkspaceMenus?.();
+    installSalesFormMemory();
 
     // 估價單表單的草稿自動儲存：只要在「建立估價單」區塊裡打字/選擇/切換任何東西，
     // 都會（debounce 一下）把目前整份內容存到本機瀏覽器，這樣關掉分頁重開也不會不見。
@@ -1113,25 +1114,22 @@ function ensureQuoteFormInitialized() {
     quoteFormInitialized = true;
     // 表單與草稿本身不依賴完整業務名單；先顯示可操作畫面，人員選單在背景補齊。
     const draft = loadQuoteDraft();
-    if (draft) restoreQuoteDraft(draft);
-    else {
-        const savedValidDays = localStorage.getItem('quote_valid_days');
-        document.getElementById('validDays').value = savedValidDays || '90';
-        document.getElementById('discountRateInput').value = '0';
-        initDate();
-        if (!document.getElementById('quoteItems').rows.length) addQuoteRow();
-        switchCompany('yushin');
-    }
+    showQuoteDraftChoice(draft);
+    document.getElementById('validDays').value = salesFormValidDays();
+    document.getElementById('discountRateInput').value = '0';
+    initDate();
+    if (!document.getElementById('quoteItems').rows.length) addQuoteRow();
+    switchCompany(salesFormCompany());
     if (currentUserRole === 'admin' || currentUserRole === 'purchaser') {
         const generation = sessionDataGeneration;
         ensureSalesListLoaded().then(() => {
             if (generation !== sessionDataGeneration) return;
-            populateSalesDropdown(!draft);
+            populateSalesDropdown(!pendingQuoteDraftChoice);
         }).catch(err => console.warn('業務名單載入失敗：', err));
     } else {
         // 業務只能選自己；登入 profile 已含姓名、代號與電話，
         // 不為了單一選項再掃完整 users collection。
-        populateSalesDropdown(!draft);
+        populateSalesDropdown(!pendingQuoteDraftChoice);
     }
 }
 
@@ -1456,6 +1454,7 @@ window.addEventListener('pageshow', event => {
 let sessionDataGeneration = 0;
 let adminPreviewReturnState = null;
 function resetSessionData() {
+    resetSalesFormMemory();
     sessionDataGeneration++;
     adminPreviewReturnState = null;
     window.resetCustomerReturnReceiptView?.();
@@ -3569,6 +3568,562 @@ function purchaseHistoryFinancialSummary(po,item,quantity){
  function start(){new MutationObserver(sync).observe(document.body,{subtree:true,childList:true,attributes:true,attributeFilter:['open','class']});sync();}
  if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',start,{once:true});else start();
 })(globalThis);
+/* Personal suggestions and drafts stay on this browser. Master and history reads retain their existing roles. */
+function salesFormScope() {
+    return currentUser?.uid ? JSON.stringify([currentUser.uid, currentUserRole]) : '';
+}
+
+function salesFormRead(key, fallback = null, personal = false) {
+    const scope = personal ? currentUser?.uid : salesFormScope();
+    if (!scope) return fallback;
+    try { return JSON.parse(localStorage.getItem('sales-form:' + scope + ':' + key)) ?? fallback; }
+    catch (_) { return fallback; }
+}
+
+function salesFormWrite(key, value, personal = false) {
+    const scope = personal ? currentUser?.uid : salesFormScope();
+    if (!scope) return;
+    try { localStorage.setItem('sales-form:' + scope + ':' + key, JSON.stringify(value)); }
+    catch (_) { /* Storage may be unavailable in private browsing. */ }
+}
+
+const salesFormQueries = new Map();
+function salesFormQuery(key, load) {
+    const scoped = JSON.stringify([salesFormScope(), key]);
+    const cached = salesFormQueries.get(scoped);
+    if (cached && Date.now() - cached.at < 120000) return cached.request;
+    const entry = {at: Date.now(), request: Promise.resolve().then(load)};
+    salesFormQueries.set(scoped, entry);
+    if (salesFormQueries.size > 100) salesFormQueries.delete(salesFormQueries.keys().next().value);
+    entry.request.catch(() => { if (salesFormQueries.get(scoped) === entry) salesFormQueries.delete(scoped); });
+    return entry.request;
+}
+
+function readSalesFormCustomer(customerId) {
+    return salesFormQuery(['customer', customerId], async () => {
+        const snap = await firestoreReadWithTimeout(db.collection('customers').doc(customerId).get(), '客戶主檔');
+        const data = snap.exists ? snap.data() : {};
+        return data?.active === false ? {} : data || {};
+    });
+}
+window.readSalesFormCustomer = readSalesFormCustomer;
+
+function rememberSalesFormProducts(items) {
+    const recent = salesFormRead('products', [], true);
+    const pairs = items.filter(item => item.productId && (item.model || item.itemCode)).map(item => ({
+        id: item.productId, code: item.model || item.itemCode, brand: item.brand
+    }));
+    const products = new Map();
+    for (const item of [...pairs, ...recent]) if (!products.has(item.id)) products.set(item.id, item);
+    salesFormWrite('products', [...products.values()].slice(0, 20), true);
+}
+
+let salesFormPicker;
+let salesFormPickerRequest = 0;
+function closeSalesFormPicker() {
+    salesFormPickerRequest++;
+    salesFormPicker?.remove();
+    salesFormPicker = null;
+}
+
+function renderSalesFormPicker(input, choices, choose) {
+    salesFormPicker?.remove();
+    if (!choices.length) return;
+    const picker = document.createElement('div');
+    picker.className = 'sales-form-picker no-print';
+    picker.setAttribute('role', 'group');
+    picker.setAttribute('aria-label', '輸入建議');
+    choices.slice(0, 20).forEach(([label, value]) => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'btn-secondary';
+        button.textContent = label;
+        button.onpointerdown = event => {
+            if (event.pointerType === 'mouse') event.preventDefault();
+        };
+        button.onclick = () => { closeSalesFormPicker(); choose(value); };
+        picker.append(button);
+    });
+    input.parentElement.append(picker);
+    salesFormPicker = picker;
+}
+
+const salesFormCustomerFields = ['ordererName', 'orderCustomer'];
+const salesFormCompany = () => salesFormRead('company', 'yushin');
+const salesFormValidDays = () => salesFormRead('valid-days', '90');
+const salesFormCustomerName = mode => document.getElementById(mode === 'quote' ? 'ordererName' : 'orderCustomer')?.value.trim() || '';
+
+function installSalesFormSuggestions() {
+    document.addEventListener('click', event => {
+        if (!event.target.closest('.sales-form-picker, #ordererName, #orderCustomer, #orderItemCode, #quoteRemarks, #orderRemarks, .item-model')) closeSalesFormPicker();
+    });
+    document.addEventListener('keydown', event => {
+        if (event.key === 'Escape') closeSalesFormPicker();
+        if (event.key === 'ArrowDown' && salesFormPicker?.parentElement.contains(event.target)) {
+            event.preventDefault();
+            salesFormPicker.querySelector('button')?.focus();
+        }
+    });
+    document.addEventListener('focusout', () => setTimeout(() => {
+        if (salesFormPicker && !salesFormPicker.parentElement.contains(document.activeElement)) {
+            // Touch can move focus before the button's click is dispatched.
+            if (!salesFormPicker.matches(':hover')) closeSalesFormPicker();
+        }
+    }, 180));
+    for (const eventName of ['focusin', 'input']) document.addEventListener(eventName, event => {
+        const input = event.target;
+        const customer = salesFormCustomerFields.includes(input.id);
+        const order = input.id === 'orderItemCode';
+        if (!customer && !order && !input.matches('.item-model')) return;
+        closeSalesFormPicker();
+        const request = salesFormPickerRequest;
+        const scope = salesFormScope(), generation = sessionDataGeneration;
+        if (!scope) return;
+        const value = input.value.trim();
+        const isCurrent = () => request === salesFormPickerRequest && scope === salesFormScope()
+            && generation === sessionDataGeneration && input.isConnected && document.activeElement === input;
+        if (customer) {
+            const recent = getRecentCustomerNames().filter(name => normalizeCustomerKey(name).includes(normalizeCustomerKey(value)));
+            const select = names => renderSalesFormPicker(input,
+                [...new Set(names)].filter(name => name !== value).map(name => [name, name]), name => {
+                    input.value = name;
+                    input.dispatchEvent(new Event('input', {bubbles: true}));
+                    input.dispatchEvent(new Event('change', {bubbles: true}));
+                    closeSalesFormPicker();
+                });
+            select(recent);
+            if (value) setTimeout(async () => {
+                if (!isCurrent()) return;
+                try {
+                    const names = await readCustomerSuggestions(value);
+                    if (isCurrent()) select([...recent, ...names]);
+                } catch (_) { /* Free text and recent customers remain available. */ }
+            }, 180);
+        } else {
+            const recent = salesFormRead('products', [], true);
+            const frequent = [...productFrequentCache.values()].flatMap(state => [...state.rows.values()])
+                .filter(item => item.active !== false && item.status !== 'INACTIVE')
+                .map(item => ({id: item.productId || item.id, code: item.manufacturerPartNo || item.sku, brand: item.brandName || item.brand}));
+            const show = items => renderSalesFormPicker(input, [...new Map(items.filter(item => item.code && item.id)
+                .map(item => [item.id, item])).values()].map(item => [[item.code, item.brand].filter(Boolean).join('｜'), item]), item => {
+                input.value = item.code;
+                const mode = order ? 'order' : 'quote';
+                clearChangedProductDetails(input, mode);
+                const brand = order ? document.getElementById('orderBrand') : input.closest('tr')?.querySelector('.item-brand');
+                selectBrandInDropdown(brand, item.brand);
+                delete input.dataset.autofillBrand;
+                if (order) { onOrderBrandSelectChange(); onOrderItemCodeChange(input); }
+                else { onQuoteBrandSelectChange(brand); onItemModelChange(input); }
+            });
+            const matching = [...recent, ...frequent].filter(item => !value
+                || normalizeItemCodeLoose(item.code).startsWith(normalizeItemCodeLoose(value)));
+            show(matching);
+            if (value && normalizeItemCodeLoose(value).length >= 2) {
+                setTimeout(async () => {
+                    if (!isCurrent()) return;
+                    if (input.dataset.productCheckStatus === 'matched' || input.dataset.autofillStatus === 'matched') return;
+                    const prefix = normalizeItemCodeLoose(value);
+                    try {
+                        const items = await salesFormQuery(['product-prefix', prefix], async () => {
+                            const snap = await firestoreReadWithTimeout(db.collection('products').orderBy('normalizedPartNo')
+                                .startAt(prefix).endAt(prefix + '\uf8ff').limit(20).get(), '貨號建議');
+                            return snap.docs.map(productMasterDocToPriceItem).filter(item => item.active)
+                                .map(item => ({id:item.productId, code:item.model, brand:item.brand}));
+                        });
+                        if (isCurrent() && input.dataset.productCheckStatus !== 'matched' && input.dataset.autofillStatus !== 'matched')
+                            show([...matching, ...items]);
+                    } catch (_) { /* Exact lookup remains available. */ }
+                }, 300);
+            } else if (!value && recent.length + frequent.length < 20) {
+                salesFormQuery('frequent-products', async () => {
+                    const snap = await firestoreReadWithTimeout(db.collection('products')
+                        .where('isFrequentlySold', '==', true).limit(20).get(), '常賣品項');
+                    return snap.docs.map(productMasterDocToPriceItem)
+                        .filter(item => item.active).map(item => ({id:item.productId, code:item.model, brand:item.brand}));
+                }).then(items => { if (isCurrent()) show([...recent, ...frequent, ...items]); }).catch(() => {});
+            }
+        }
+    });
+}
+
+function salesFormHistoryRecordValid(record) {
+    const invalid = ['cancelled', 'canceled', 'voided', 'void', 'invalid', 'draft', 'deleted'];
+    return !record.deletedAt && !record.cancelledAt && !record.voidedAt && record.isCancelled !== true
+        && ![record.status, record.orderStatus].some(status => invalid.includes(String(status || '').toLowerCase()));
+}
+
+function salesFormHistory(type, customer, match = null) {
+    const token = fullHistoryQueryToken(type, customer);
+    if (!token) return Promise.resolve([]);
+    const collection = type === 'quote' ? 'quotes' : 'orders';
+    if (match?.productId) {
+        const company = match.company;
+        return salesFormQuery([collection, customerIdForName(customer), match.productId, company], async () => {
+            let query = db.collection(collection).where('customerId', '==', customerIdForName(customer))
+                .where('company', '==', company).where('productIds', 'array-contains', match.productId);
+            if (!canViewAllData(collection)) {
+                if (currentUserCode) query = query.where('salesCode', '==', currentUserCode);
+                else query = query.where('ownerUid', '==', currentUser.uid);
+            }
+            try {
+                const snapshot = await firestoreReadWithTimeout(query.orderBy(type === 'quote' ? 'quoteDate' : 'orderDate', 'desc')
+                    .orderBy('createdAt', 'desc').limit(24).get(), '客戶產品價格');
+                return snapshot.docs.map(doc => ({...doc.data(), id: doc.id})).filter(salesFormHistoryRecordValid);
+            } catch (error) {
+                if (error?.code !== 'failed-precondition') throw error;
+                return salesFormHistory(type, customer);
+            }
+        });
+    }
+    return salesFormQuery([collection, token], async () => {
+        const snapshot = await firestoreReadWithTimeout(scopedHistorySearchQuery(collection, token).limit(24).get(), '近期交易參考');
+        return snapshot.docs.map(doc => ({...doc.data(), id: doc.id}));
+    }).then(rows => {
+        const local = type === 'quote' ? myQuotesCache.slice(0, 24).filter(canUseQuote) : [];
+        const merged = new Map([...local, ...rows].map(record => [record.id || record.quoteNo, record]));
+        return [...merged.values()].filter(record => salesFormHistoryRecordValid(record) && normalizeCustomerKey(
+            type === 'quote' ? record.ordererName : record.customerName) === normalizeCustomerKey(customer));
+    });
+}
+
+function salesFormHistoryItem(record, item, match) {
+    if (item.productId !== match.productId || normalizeBrandLookupKey(item.brand || record.brand) !== normalizeBrandLookupKey(match.brand)) return false;
+    const normal = value => String(value || '').normalize('NFKC').trim().toLowerCase();
+    return normal(item.spec || item.specification) === normal(match.spec)
+        && (!match.unit || normal(item.unit) === normal(match.unit));
+}
+
+const salesFormPriceRequests = new WeakMap();
+async function showSalesFormPrices(mode, match, priceField) {
+    if (!priceField) return;
+    const request = {};
+    salesFormPriceRequests.set(priceField, request);
+    priceField.parentElement.querySelector('.sales-form-prices')?.remove();
+    const customer = salesFormCustomerName(mode);
+    if (!customer || !match?.productId || !currentUser || salesFormCustomerConfirmed[mode] !== customer) return;
+    const order = mode === 'order';
+    const company = order ? orderEntryCompany() : currentCompany;
+    const scope = salesFormScope(), generation = sessionDataGeneration;
+    const isCurrent = () => salesFormPriceRequests.get(priceField) === request && priceField.isConnected
+        && scope === salesFormScope() && generation === sessionDataGeneration
+        && (!order || document.getElementById('orderModalOverlay')?.classList.contains('active'))
+        && customer === salesFormCustomerName(mode) && company === (order ? orderEntryCompany() : currentCompany)
+        && (order ? window._orderModalProductId : priceField.closest('tr')?.querySelector('.item-product-id')?.value) === match.productId;
+    const history = await Promise.allSettled(['quote','order'].map(type => salesFormHistory(type, customer, {...match, company})));
+    if (!isCurrent()) return;
+    const references = history.flatMap((result, index) => {
+        const quote = index === 0;
+        const dateKey = quote ? 'quoteDate' : 'orderDate';
+        const records = (result.value || []).filter(record => record.company === company
+            && record.priceIncludesTax !== false && (!record.currency || record.currency === DEFAULT_CURRENCY));
+        records.sort((a, b) => String(b[dateKey] || '').replace(/\//g,'-').localeCompare(String(a[dateKey] || '').replace(/\//g,'-'))
+            || String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+        for (const record of records) {
+            const items = (record.items?.length ? record.items : [record]).filter(item => salesFormHistoryItem(record, item, match)
+                && item.priceIncludesTax !== false && !item.cancelledAt);
+            const prices = [...new Set(items.map(item => String(quote ? item.price ?? '' : item.unitPrice ?? '').trim()).filter(price => price !== ''))];
+            if (prices.length !== 1 || !record[dateKey]) continue;
+            const price = Number(prices[0].replace(/,/g, ''));
+            if (Number.isFinite(price) && price >= 0) return [[quote ? '近期估價' : '近期成交', price, record[dateKey]]];
+        }
+        return [];
+    });
+    if (match.priceListActive !== false && match.price != null && match.price !== '') references.push(['主檔售價', match.price, '']);
+    if (!references.length) return;
+    const box = document.createElement('div');
+    box.className = 'sales-form-prices no-print';
+    for (const [label, amount, date] of references) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'btn-secondary';
+        button.textContent = `${label} ${date} NT$ ${Number(amount).toLocaleString()}（含稅）｜套用`.replace(/ {2}/g, ' ');
+        button.disabled = Boolean(priceField.readOnly || priceField.disabled);
+        button.onclick = () => {
+            if (!isCurrent() || priceField.readOnly || priceField.disabled) return;
+            priceField.value = amount;
+            priceField.dispatchEvent(new Event('input', {bubbles: true}));
+        };
+        box.append(button);
+    }
+    priceField.after(box);
+}
+
+function refreshSalesFormPrices(mode) {
+    const order = mode === 'order';
+    const fields = document.querySelectorAll(order ? '#orderUnitPrice' : '#quoteItems .inc-price');
+    for (const price of fields) {
+        const id = order ? window._orderModalProductId : price.closest('tr')?.querySelector('.item-product-id')?.value;
+        const match = id && priceList.find(item => item.productId === id);
+        showSalesFormPrices(mode, match, price);
+    }
+}
+
+function clearSalesFormPrices(field) {
+    if (!field) return;
+    salesFormPriceRequests.delete(field);
+    field.parentElement.querySelector('.sales-form-prices')?.remove();
+}
+window.clearSalesFormPrices = clearSalesFormPrices;
+window.showSalesFormPrices = showSalesFormPrices;
+
+const salesFormFieldEdits = new WeakMap();
+function captureSalesFormEdits(selectors, host = document) {
+    const generation = sessionDataGeneration;
+    const fields = selectors.map(selector => {
+        const field = host?.querySelector(selector);
+        return [selector.startsWith('#') ? selector.slice(1) : selector, field, field?.value, salesFormFieldEdits.get(field)];
+    });
+    return {
+        current: () => generation === sessionDataGeneration,
+        changes: () => Object.fromEntries(fields.map(([key, field, value, revision]) => [
+            key, field?.value !== value || salesFormFieldEdits.get(field) !== revision
+        ]))
+    };
+}
+window.captureSalesFormEdits = captureSalesFormEdits;
+
+const salesFormCustomerRequests = {quote: 0, order: 0};
+const salesFormCustomerConfirmed = {quote: '', order: ''};
+function clearSalesFormCustomer(mode) {
+    salesFormCustomerRequests[mode]++;
+    salesFormCustomerConfirmed[mode] = '';
+    const quote = mode === 'quote';
+    const title = document.getElementById(quote ? 'clientName' : 'orderInvoiceTitle');
+    title.value = '';
+    document.getElementById(quote ? 'quoteTitleChoices' : 'invoiceTitleChoices')?.replaceChildren();
+    const codes = document.querySelectorAll(quote ? '#quoteItems .item-hospital-code' : '#orderHospitalItemCode');
+    codes.forEach(field => { field.value = ''; });
+    if (quote) {
+        activeQuoteOptionalFields = new Set();
+        document.querySelectorAll('#quoteItems .quote-extra-fields').forEach(details => {
+            if (!Array.from(details.querySelectorAll('input')).some(field => field.value)) details.open = false;
+        });
+    }
+    else {
+        newOrderDraftItems.forEach(item => { delete item.hospitalItemCode; });
+        window.orderDeliveryCustomerTyping?.();
+    }
+    document.querySelectorAll(quote ? '#quoteItems .inc-price' : '#orderUnitPrice').forEach(clearSalesFormPrices);
+}
+
+function renderSalesFormTitleChoices(mode, field, titles) {
+    const host = document.getElementById(mode === 'quote' ? 'quoteTitleChoices' : 'invoiceTitleChoices');
+    if (!host) return;
+    host.replaceChildren();
+    const alternatives = [...new Set(titles.map(value => String(value || '').trim()).filter(Boolean))].slice(0, 8);
+    if (!alternatives.length || (alternatives.length === 1 && alternatives[0] === field.value)) return;
+    const select = document.createElement('select');
+    select.disabled = field.disabled;
+    select.setAttribute('aria-label', mode === 'quote' ? '常用估價抬頭' : '客戶發票抬頭');
+    select.add(new Option(mode === 'quote' ? '選擇常用估價抬頭' : '選擇客戶發票抬頭', ''));
+    alternatives.forEach(value => select.add(new Option(value, value)));
+    select.onchange = () => {
+        if (select.value) {
+            field.value = select.value;
+            field.dispatchEvent(new Event('input', {bubbles: true}));
+        }
+    };
+    host.append(select);
+}
+
+async function confirmSalesFormCustomer(mode, {preserve = false} = {}) {
+    const name = salesFormCustomerName(mode), id = customerIdForName(name);
+    const generation = sessionDataGeneration, request = ++salesFormCustomerRequests[mode];
+    const quote = mode === 'quote';
+    const field = document.getElementById(quote ? 'clientName' : 'orderInvoiceTitle');
+    const opening = orderModalOpenGeneration;
+    if (!id || !currentUser || !field) return;
+    const before = field.value, revision = salesFormFieldEdits.get(field);
+    const current = () => request === salesFormCustomerRequests[mode] && generation === sessionDataGeneration
+        && (quote || opening === orderModalOpenGeneration) && name === salesFormCustomerName(mode);
+    salesFormCustomerConfirmed[mode] = name;
+    const master = readSalesFormCustomer(id);
+    if (quote) applyCustomerQuotePreferences(name);
+    const delivery = quote ? null : window.loadOrderCustomerAddresses?.({applyMode: !preserve, master});
+    refreshSalesFormPrices(mode);
+    try {
+        const data = await master;
+        if (!current()) return;
+        const primary = quote ? data.defaultQuoteTitle || data.quoteTitle : data.defaultInvoiceTitle || data.invoiceTitle;
+        const raw = quote ? data.quoteTitles : data.invoiceTitles;
+        const options = [primary, ...(Array.isArray(raw) ? raw.filter(x => typeof x === 'string') : [])];
+        if (!preserve && primary && !before && !field.value && salesFormFieldEdits.get(field) === revision) field.value = primary;
+        renderSalesFormTitleChoices(mode, field, options);
+        if (quote && options.filter(Boolean).length === 0) {
+            const records = await salesFormHistory('quote', name);
+            if (!current()) return;
+            records.sort((a,b) => String(b.quoteDate || '').localeCompare(String(a.quoteDate || '')));
+            renderSalesFormTitleChoices(mode, field, records.map(record => record.clientName));
+        }
+    } catch (_) { /* Manual entry is available when the master is offline. */ }
+    await delivery;
+    if (!current()) return;
+    if (quote) {
+        document.querySelectorAll('#quoteItems tr').forEach(row => {
+            const productId = row.querySelector('.item-product-id')?.value;
+            applySalesFormHospitalCode(mode, priceList.find(item => item.productId === productId), row);
+        });
+        saveQuoteDraft();
+    } else {
+        applySalesFormHospitalCode(mode, priceList.find(item => item.productId === window._orderModalProductId));
+        newOrderDraftItems.forEach(item => {
+            if (!item.productId || item.hospitalItemCode) return;
+            salesFormHospitalCodeFor(name, item).then(code => {
+                if (current() && !item.hospitalItemCode && newOrderDraftItems.includes(item)) {
+                    item.hospitalItemCode = code;
+                    saveOrderDraft();
+                }
+            });
+        });
+        saveOrderDraft();
+    }
+}
+window.confirmSalesFormCustomer = confirmSalesFormCustomer;
+
+async function applySalesFormHospitalCode(mode, match, row) {
+    const quote = mode === 'quote';
+    const field = quote ? row?.querySelector('.item-hospital-code') : document.getElementById('orderHospitalItemCode');
+    const name = salesFormCustomerName(mode);
+    if (!field || field.value || !match?.productId || !name || !currentUser || salesFormCustomerConfirmed[mode] !== name) return;
+    const revision = salesFormFieldEdits.get(field), request = salesFormCustomerRequests[mode];
+    const generation = sessionDataGeneration, opening = orderModalOpenGeneration;
+    const isCurrent = () => field.isConnected && !field.value && revision === salesFormFieldEdits.get(field)
+        && generation === sessionDataGeneration && name === salesFormCustomerName(mode) && request === salesFormCustomerRequests[mode]
+        && (quote ? row.querySelector('.item-product-id')?.value === match.productId
+            : opening === orderModalOpenGeneration && window._orderModalProductId === match.productId);
+    try {
+        const value = await salesFormHospitalCodeFor(name, match);
+        if (!isCurrent()) return;
+        field.value = value;
+        if (field.value) {
+            if (quote) saveQuoteDraft();
+            else saveOrderDraft();
+        }
+    } catch (_) { /* The optional field remains editable. */ }
+}
+async function salesFormHospitalCodeFor(name, match) {
+    const [master, quotes, orders] = await Promise.allSettled([
+        readSalesFormCustomer(customerIdForName(name)), salesFormHistory('quote', name), salesFormHistory('order', name)
+    ]);
+    const records = [...(quotes.value || []), ...(orders.value || [])].sort((a,b) =>
+        String(b.orderDate || b.quoteDate || '').replace(/\//g,'-').localeCompare(String(a.orderDate || a.quoteDate || '').replace(/\//g,'-')));
+    const historical = records.flatMap(record => (record.items || [record]).filter(item =>
+        salesFormHistoryItem(record, item, match))).find(item => item.hospitalItemCode)?.hospitalItemCode;
+    return master.value?.hospitalItemCodes?.[match.productId] || historical || '';
+}
+window.applySalesFormHospitalCode = applySalesFormHospitalCode;
+
+let pendingQuoteDraftChoice = null;
+function showQuoteDraftChoice(draft) {
+    pendingQuoteDraftChoice = draft;
+    const banner = document.getElementById('quoteDraftChoice');
+    banner.hidden = !draft;
+    document.getElementById('printableQuote').inert = !!draft;
+    for (const selector of ['#quoteCreatePanel .quote-primary-actions', '#quoteCreatePanel .company-sub-nav']) {
+        const element = document.querySelector(selector);
+        if (element) element.inert = !!draft;
+    }
+    if (draft) document.getElementById('quoteDraftMessage').textContent = salesFormDraftMessage(draft);
+}
+
+function salesFormDraftMessage(draft) {
+    const date = new Date(draft.savedAt);
+    return '有一張未完成的草稿' + (Number.isFinite(date.getTime()) ? '，最後儲存於 ' + date.toLocaleString('zh-TW', {hour12:false}) : '') + '。';
+}
+
+window.chooseQuoteDraft = function(resume) {
+    const draft = pendingQuoteDraftChoice;
+    showQuoteDraftChoice(null);
+    if (resume && draft) {
+        quoteNoGeneration++;
+        restoreQuoteDraft(draft);
+        populateSalesDropdown(false);
+        confirmSalesFormCustomer('quote', {preserve:true});
+    } else {
+        localStorage.removeItem(quoteDraftStorageKey());
+        populateSalesDropdown(true);
+    }
+};
+
+function resetSalesFormMemory() {
+    closeSalesFormPicker();
+    salesFormQueries.clear();
+    salesFormCustomerRequests.quote++;
+    salesFormCustomerRequests.order++;
+    salesFormCustomerConfirmed.quote = salesFormCustomerConfirmed.order = '';
+    activeQuoteOptionalFields = new Set();
+    showQuoteDraftChoice(null);
+    for (const id of ['quoteTitleChoices','invoiceTitleChoices']) document.getElementById(id)?.replaceChildren();
+    document.querySelectorAll('.sales-form-prices').forEach(element => element.remove());
+}
+
+function installSalesFormMemory() {
+    installSalesFormSuggestions();
+    document.addEventListener('input', event => {
+        const field = event.target;
+        salesFormFieldEdits.set(field, {});
+        if (field.id === 'ordererName') clearSalesFormCustomer('quote');
+        if (field.id === 'orderCustomer') clearSalesFormCustomer('order');
+        if (field.id === 'orderCompany') {
+            salesFormWrite('company', orderEntryCompany());
+            refreshSalesFormPrices('order');
+        }
+        if (field.closest('#orderModalOverlay')) saveOrderDraft();
+    });
+    document.addEventListener('focusin', async event => {
+        const field = event.target;
+        if (!['orderRemarks','quoteRemarks'].includes(field.id)) return;
+        const mode = field.id === 'orderRemarks' ? 'order' : 'quote';
+        const name = salesFormCustomerName(mode), generation = sessionDataGeneration;
+        if (!name || !currentUser) return;
+        try {
+            const records = await salesFormHistory(mode, name);
+            if (document.activeElement !== field || generation !== sessionDataGeneration || name !== salesFormCustomerName(mode)) return;
+            const remarks = [...new Set(records.map(record => record.remarks).filter(Boolean))].slice(0, 5);
+            renderSalesFormPicker(field, remarks.map(value => [value, value]), value => {
+                field.value = value;
+                field.dispatchEvent(new Event('input', {bubbles:true}));
+            });
+        } catch (_) { /* The remarks field remains editable. */ }
+    });
+    document.addEventListener('change', event => {
+        if (event.target.closest('#orderModalOverlay')) saveOrderDraft();
+    });
+    window.addEventListener('pagehide', () => {
+        if (quoteFormInitialized) saveQuoteDraft();
+        saveOrderDraft();
+    });
+}
+
+window.invalidateSalesFormCustomer = customerId => {
+    salesFormQueries.delete(JSON.stringify([salesFormScope(), ['customer', customerId]]));
+};
+
+function recordSalesFormSuccess(customer, items) {
+    salesFormQueries.clear();
+    rememberRecentCustomerName(customer);
+    rememberSalesFormProducts(items || []);
+}
+window.recordSalesFormSuccess = recordSalesFormSuccess;
+
+window.finishQuoteDraftSave = quote => {
+    if (document.getElementById('quoteNo').value !== quote.quoteNo) return;
+    const current = collectCurrentQuoteRecord();
+    const fields = ['company','clientName','ordererName','ownerUid','discountRate','validDays','remarks','items'];
+    const clean = fields.every(key => JSON.stringify(quote[key]) === JSON.stringify(current[key]));
+    if (!editingQuoteNo) {
+        setQuoteEditingContext(quote.quoteNo);
+        setQuoteOwnerSelection(quote, true);
+    }
+    if (!clean) { saveQuoteDraft(); return; }
+    saveQuoteDraft();
+    const draft = loadQuoteDraft();
+    if (draft) {
+        const {savedAt, ...content} = draft;
+        savedQuoteFormContent = JSON.stringify(content);
+        localStorage.removeItem(quoteDraftStorageKey());
+    }
+};
 // One authoritative order document commit. Features own drafts, IDs and presentation;
 // inventory initialization and delayed quote/source synchronization remain checkpoints.
 async function commitOrderCreation(orderId,data,{actorUid=currentUser?.uid,actorRole=currentUserRole,linkForecast=false,expectedForecastUpdatedAt=''}={}) {
@@ -4986,7 +5541,10 @@ function applyCompanyTheme(compKey, el) {
 window.switchCompany = function(compKey, el) {
     setQuoteEditingContext('');
     setQuoteOutputStatus('');
+    if (!Object.hasOwn(companyData, compKey)) return;
     applyCompanyTheme(compKey, el);
+    if (el) salesFormWrite('company', compKey);
+    refreshSalesFormPrices('quote');
     generateQuoteNo();
 };
 
@@ -6462,8 +7020,14 @@ window.onQuoteBrandSelectChange = function(select, userChanged = false) {
         }
     }
     if (userChanged) {
-        delete row.querySelector('.item-model')?.dataset.autofillBrand;
+        const code = row.querySelector('.item-model');
+        delete code?.dataset.autofillBrand;
+        const previouslyMatched = !!row.querySelector('.item-product-id')?.value;
         invalidateQuoteProductIdentityIfBrandChanged(select);
+        if (previouslyMatched && !row.querySelector('.item-product-id')?.value) {
+            clearChangedProductDetails(code, 'quote', true);
+            if (code.value.trim()) onItemModelChange(code);
+        }
     }
     const brand = quoteRowBrandValue(row);
     const brandIdInput = row.querySelector('.item-brand-id');
@@ -6518,6 +7082,7 @@ window.onOrderBrandSelectChange = function(userChanged = false) {
     if (!userChanged) return;
     const codeInput = document.getElementById('orderItemCode');
     delete codeInput?.dataset.autofillBrand;
+    if (window._orderModalProductId) clearChangedProductDetails(codeInput, 'order', true);
     clearOrderProductIdentityKeepBrand(codeInput);
     const selectedBrand = getBrandFieldValue('orderBrand', 'orderBrandOther');
     if (codeInput?.value.trim() && (select.value !== '其他' || selectedBrand)) {
@@ -6526,8 +7091,10 @@ window.onOrderBrandSelectChange = function(userChanged = false) {
 };
 
 window.onOrderBrandOtherInput = function() {
-    delete document.getElementById('orderItemCode')?.dataset.autofillBrand;
-    clearOrderProductIdentityKeepBrand(document.getElementById('orderItemCode'));
+    const code = document.getElementById('orderItemCode');
+    delete code?.dataset.autofillBrand;
+    if (window._orderModalProductId) clearChangedProductDetails(code, 'order', true);
+    clearOrderProductIdentityKeepBrand(code);
 };
 
 window.onOrderBrandOtherChange = function() {
@@ -6574,13 +7141,13 @@ function productLookupBrand(input, brand) {
     return input.dataset.autofillBrand === normalizeBrandLookupKey(brand) ? '' : brand;
 }
 
-function clearChangedProductDetails(input, mode) {
+function clearChangedProductDetails(input, mode, force = false) {
     const previousCode = input.dataset.matchedProductCode || (mode === 'order' ? input.dataset.preserveOrderPriceCode : '');
-    if (!previousCode || previousCode === normalizeItemCodeLoose(input.value)) return;
+    if (!force && (!previousCode || previousCode === normalizeItemCodeLoose(input.value))) return;
     const row = mode === 'quote' ? input.closest('tr') : null;
     const fields = mode === 'quote'
-        ? ['.item-cn', '.item-en', '.item-spec', '.inc-price', '.ex-price', '.item-origin', '.item-lead-time']
-        : ['orderItemName', 'orderItemNameEn', 'orderSpec', 'orderUnitPrice', 'orderCostPrice', 'orderSelfSupplier'];
+        ? ['.item-cn', '.item-en', '.item-spec', '.inc-price', '.ex-price', '.item-origin', '.item-lead-time', '.item-hospital-code', '.item-unit']
+        : ['orderItemName', 'orderItemNameEn', 'orderSpec', 'orderUnitPrice', 'orderCostPrice', 'orderSelfSupplier', 'orderOrigin', 'orderHospitalItemCode', 'orderUnit'];
     fields.forEach(key => {
         const field = row ? row.querySelector(key) : document.getElementById(key);
         if (field) { field.value = ''; delete field.dataset.autofillCost; }
@@ -6594,11 +7161,13 @@ function clearChangedProductDetails(input, mode) {
     delete input.dataset.autofillBrand;
     delete input.dataset.matchedProductCode;
     delete input.dataset.preserveOrderPriceCode;
+    if (mode === 'order') window._orderModalProductId = '';
+    window.clearSalesFormPrices?.(row ? row.querySelector('.inc-price') : document.getElementById('orderUnitPrice'));
     if (row) calculateTotals();
     else { orderCostRequestGeneration++; const confirmed=document.getElementById('orderSelfOrderConfirmed');if(confirmed)confirmed.value=window.defaultOrderEntrySelfOrderStatus?.()||'pending';window.syncOrderEntrySelfStatus?.();calcOrderTotal(); }
 }
 
-async function applyOrderProductMatch(input, match) {
+async function applyOrderProductMatch(input, match, edits = {}) {
     if (!input || !match) return;
     clearQuickProductButton(input);
     clearProductMatchChoices(input);
@@ -6615,11 +7184,15 @@ async function applyOrderProductMatch(input, match) {
         onOrderBrandSelectChange();
     }
     const itemNameInput = document.getElementById('orderItemName');
-    if (itemNameInput) itemNameInput.value = match.nameCn || match.nameEn || '';
-    const itemNameEnInput=document.getElementById('orderItemNameEn');if(itemNameEnInput)itemNameEnInput.value=match.nameEn||'';
-    const specInput=document.getElementById('orderSpec');if(specInput)specInput.value=match.spec||match.specification||'';
+    if (itemNameInput && !edits.orderItemName) itemNameInput.value = match.nameCn || match.nameEn || '';
+    const itemNameEnInput=document.getElementById('orderItemNameEn');if(itemNameEnInput && !edits.orderItemNameEn)itemNameEnInput.value=match.nameEn||'';
+    const specInput=document.getElementById('orderSpec');if(specInput && !edits.orderSpec)specInput.value=match.spec||match.specification||'';
     const priceInput = document.getElementById('orderUnitPrice');
-    if (!preservePrice && priceInput) {
+    for (const [id, value] of [['orderOrigin', match.origin], ['orderUnit', match.unit]]) {
+        const field = document.getElementById(id);
+        if (field && !edits[id]) field.value = value || '';
+    }
+    if (!preservePrice && !edits.orderUnitPrice && priceInput) {
         priceInput.value = match.price ?? '';
         calcOrderTotal();
     }
@@ -6629,9 +7202,12 @@ async function applyOrderProductMatch(input, match) {
     if (hiddenProductLine) hiddenProductLine.value = match.productLine || '';
     input.dataset.productType = match.productType || '';
     renderNewOrderDraftItems();
+    window.showSalesFormPrices?.('order', match, priceInput);
+    window.applySalesFormHospitalCode?.('order', match);
     await Promise.all([applyOrderProductCost(match), refreshOrderWarehouseStock()]);
 }
 
+const orderProductFieldEdits = new WeakMap();
 let orderProductCheckGeneration = 0;
 window.onOrderItemCodeChange = async function(input) {
     clearTimeout(orderItemCodeTimer);
@@ -6641,6 +7217,11 @@ window.onOrderItemCodeChange = async function(input) {
     const lookupBrand = productLookupBrand(input, selectedBrand);
     const generation = ++orderProductCheckGeneration;
     const opening = orderModalOpenGeneration;
+    const previousCheck = orderProductFieldEdits.get(input);
+    const scope = previousCheck?.value === value && previousCheck.opening === opening ? previousCheck.scope
+        : window.captureSalesFormEdits?.(['#orderItemName','#orderItemNameEn','#orderSpec','#orderUnitPrice','#orderOrigin']);
+    if (input.dataset.productCheckStatus === 'matched' && window._orderModalProductId
+        && input.dataset.matchedProductCode === normalizeItemCodeLoose(value)) return;
     clearQuickProductButton(input);
     clearProductMatchChoices(input);
     if (!value) {
@@ -6652,7 +7233,7 @@ window.onOrderItemCodeChange = async function(input) {
     input.dataset.productCheckStatus = 'checking';
     renderNewOrderDraftItems();
     const isCurrent = () => generation === orderProductCheckGeneration && opening === orderModalOpenGeneration
-        && input.value.trim() === value && getBrandFieldValue('orderBrand', 'orderBrandOther') === selectedBrand;
+        && (scope?.current() ?? true) && input.value.trim() === value && getBrandFieldValue('orderBrand', 'orderBrandOther') === selectedBrand;
     try {
         const matches = await findProductsByCode(value, {throwOnError:true});
         if (!isCurrent()) return;
@@ -6667,7 +7248,7 @@ window.onOrderItemCodeChange = async function(input) {
             renderNewOrderDraftItems();
             return;
         }
-        await applyOrderProductMatch(input, match);
+        await applyOrderProductMatch(input, match, scope?.changes());
     } catch (err) {
         if (!isCurrent()) return;
         input.dataset.productCheckStatus = 'error';
@@ -6681,20 +7262,22 @@ window.onOrderItemCodeInput = function(input) {
     orderProductCheckGeneration++;
     clearChangedProductDetails(input, 'order');
     input.dataset.productCheckStatus=input.value.trim()?'checking':'';
-    queueProductCodeSuggestions(input.value);
+    window.clearSalesFormPrices?.(document.getElementById('orderUnitPrice'));
     clearOrderProductMatch(input, { preserveBrand:true });
     clearQuickProductButton(input);
     clearProductMatchChoices(input);
     const value = input.value.trim();
     renderNewOrderDraftItems();
     if (!value) return;
+    orderProductFieldEdits.set(input, {value, opening: orderModalOpenGeneration,
+        scope: window.captureSalesFormEdits?.(['#orderItemName','#orderItemNameEn','#orderSpec','#orderUnitPrice','#orderOrigin'])});
     orderItemCodeTimer = setTimeout(() => onOrderItemCodeChange(input), 180);
 };
 
 // 客戶名稱自動完成：僅抓「最近 10 筆」估價單取樣，避免隨估價單累積而讀取量無上限增長
 window.saveToStorage = function() {
     const validDays = document.getElementById('validDays').value;
-    localStorage.setItem('quote_valid_days', validDays);
+    if (validDays !== '' && Number(validDays) >= 0 && Number.isInteger(Number(validDays))) salesFormWrite('valid-days', validDays, true);
 };
 
 
@@ -6746,7 +7329,7 @@ function quotePreferenceCustomerName() {
 }
 
 window.applyCurrentQuoteCustomerPreferences = function() {
-    return applyCustomerQuotePreferences(quotePreferenceCustomerName());
+    return confirmSalesFormCustomer('quote');
 };
 
 window.applyCustomerQuotePreferences = async function(customerName) {
@@ -6754,14 +7337,11 @@ window.applyCustomerQuotePreferences = async function(customerName) {
     activeQuoteOptionalFields = new Set();
     const customerId = customerIdForName(name);
     if (!customerId || !currentUser) return;
+    const generation = sessionDataGeneration;
     try {
-        const snapshot = await firestoreReadWithTimeout(
-            db.collection('customers').doc(customerId).get(),
-            '客戶估價偏好'
-        );
-        const fields = snapshot.exists && Array.isArray(snapshot.data()?.quoteOptionalFields)
-            ? snapshot.data().quoteOptionalFields
-            : [];
+        const data = await readSalesFormCustomer(customerId);
+        if (generation !== sessionDataGeneration || customerId !== customerIdForName(quotePreferenceCustomerName())) return;
+        const fields = Array.isArray(data.quoteOptionalFields) ? data.quoteOptionalFields : [];
         // 估價單目前只保留仍可編輯的「更多資訊」欄位；舊偏好不再讓已移除欄位自動展開。
         const supportedFields = new Set(['origin','leadTime','hospitalItemCode']);
         activeQuoteOptionalFields = new Set(fields.filter(field => supportedFields.has(field)));
@@ -6805,16 +7385,16 @@ window.addQuoteRow = function(itemData = {}) {
             <div class="item-input-group">
                 <div class="field-row">
                     <label>貨號：</label>
-                    <input type="text" class="item-model" list="priceModelList" value="${itemData.model || ''}" oninput="onItemModelInput(this)" onchange="onItemModelChange(this)">
+                    <input type="text" class="item-model" autocomplete="off" value="${escapeAttr(itemData.model || '')}" oninput="onItemModelInput(this)" onchange="onItemModelChange(this)">
                 </div>
                 <div class="product-stock-hint quote-warehouse-stock-hint no-print" role="status" aria-live="polite" hidden></div>
                 <div class="field-row">
                     <label>中文品名：</label>
-                    <input type="text" class="item-cn" list="priceNameCnList" value="${itemData.nameCn || ''}" onchange="onItemCnChange(this)">
+                    <input type="text" class="item-cn" list="priceNameCnList" value="${escapeAttr(itemData.nameCn || '')}" onchange="onItemCnChange(this)">
                 </div>
                 <div class="field-row">
                     <label>英文品名：</label>
-                    <input type="text" class="item-en" list="priceNameEnList" value="${itemData.nameEn || ''}">
+                    <input type="text" class="item-en" list="priceNameEnList" value="${escapeAttr(itemData.nameEn || '')}">
                 </div>
 
                 <div class="item-row-pair">
@@ -6824,15 +7404,16 @@ window.addQuoteRow = function(itemData = {}) {
                         <input type="text" class="item-brand-other" placeholder="輸入實際廠牌名稱" autocomplete="off" oninput="onQuoteBrandOtherInput(this)" style="display:none;">
                         <small class="quote-brand-restriction"></small>
                         <input type="hidden" class="item-product-line" value="${escapeAttr(itemData.productLine || '')}">
-                        <input type="hidden" class="item-product-type" value="${itemData.productType || ''}">
+                        <input type="hidden" class="item-product-type" value="${escapeAttr(itemData.productType || '')}">
                         <input type="hidden" class="item-brand-id" value="${escapeAttr(itemData.brandId || brandIdForName(itemData.brand || ''))}">
-                        <input type="hidden" class="item-product-id" value="${itemData.productId || ''}">
+                        <input type="hidden" class="item-product-id" value="${escapeAttr(itemData.productId || '')}">
+                        <input type="hidden" class="item-unit" value="${escapeAttr(itemData.unit || '')}">
                     </div>
                 </div>
 
                 <div class="field-row">
                     <label>規格：</label>
-                    <textarea class="item-spec" placeholder=" ">${itemData.spec || ''}</textarea>
+                    <textarea class="item-spec" placeholder=" ">${escapeAttr(itemData.spec || '')}</textarea>
                 </div>
                 <details class="quote-extra-fields no-print">
                     <summary>＋ 更多資訊</summary>
@@ -6885,6 +7466,10 @@ window.onItemModelChange = async function(input) {
     const value = input.value.trim();
     const row = input.closest('tr');
     const brand = quoteRowBrandValue(row);
+    if (input.dataset.autofillStatus === 'matched' && row?.querySelector('.item-product-id')?.value
+        && input.dataset.matchedProductCode === normalizeItemCodeLoose(value)) return;
+    const scope = quoteProductChecks.get(input)?.scope
+        || window.captureSalesFormEdits?.(['.item-cn','.item-en','.item-spec','.inc-price','.item-origin','.item-lead-time'], row);
     const check = {};
     quoteProductChecks.set(input, check);
     clearQuickProductButton(input);
@@ -6895,7 +7480,7 @@ window.onItemModelChange = async function(input) {
     });
     input.dataset.autofillStatus = value ? 'checking' : '';
     if (!value) return;
-    const isCurrent = () => quoteProductChecks.get(input) === check && input.value.trim() === value
+    const isCurrent = () => (scope?.current() ?? true) && quoteProductChecks.get(input) === check && input.value.trim() === value
         && quoteRowBrandValue(row) === brand && row?.isConnected !== false;
     try {
         const matches = await findProductsByCode(value, {throwOnError:true});
@@ -6908,7 +7493,7 @@ window.onItemModelChange = async function(input) {
             return;
         }
         input.dataset.autofillStatus = 'matched';
-        applyQuoteProductMatch(row, match);
+        applyQuoteProductMatch(row, match, scope?.changes());
     } catch (_) {
         if (!isCurrent()) return;
         input.dataset.autofillStatus = 'error';
@@ -7017,6 +7602,7 @@ function quoteDraftStorageKey() {
         : accountKey;
 }
 let editingQuoteNo = '';
+let savedQuoteFormContent = '';
 
 function updateQuoteEditingBanner() {
     const banner = document.getElementById('quoteEditingBanner');
@@ -7068,9 +7654,11 @@ window.saveLoadedQuoteAsNew = async function() {
 // 重新打開系統時都能接著剛剛還沒印完的那張繼續打，不會憑空消失。
 // 只有按「製作下一張估價單」才會真的清空、換成全新的草稿。
 function saveQuoteDraft() {
-    if (!currentUser || restoringQuoteDraft) return;
+    if (!currentUser || restoringQuoteDraft || pendingQuoteDraftChoice) return;
     try {
         const items = Array.from(document.querySelectorAll('#quoteItems tr')).map(row => ({
+            productId: row.querySelector('.item-product-id')?.value || '',
+            unit: row.querySelector('.item-unit')?.value || '',
             nameEn: row.querySelector('.item-en')?.value || '',
             nameCn: row.querySelector('.item-cn')?.value || '',
             model: row.querySelector('.item-model')?.value || '',
@@ -7086,6 +7674,7 @@ function saveQuoteDraft() {
         }));
 
         const draft = {
+            savedAt: new Date().toISOString(),
             company: currentCompany,
             clientName: document.getElementById('clientName')?.value || '',
             ordererName: document.getElementById('ordererName')?.value || '',
@@ -7098,6 +7687,10 @@ function saveQuoteDraft() {
             editingQuoteNo,
             items
         };
+        const {savedAt, ...content} = draft;
+        if (JSON.stringify(content) === savedQuoteFormContent) return;
+        if (!draft.clientName && !draft.ordererName && !draft.remarks && !draft.editingQuoteNo
+            && !draft.items.some(item => item.model || item.nameCn || item.nameEn || item.spec || Number(item.price))) return;
         localStorage.setItem(quoteDraftStorageKey(), JSON.stringify(draft));
     } catch (e) {
         console.error('儲存估價單草稿失敗：', e);
@@ -7119,13 +7712,14 @@ function loadQuoteDraft() {
 // 再逐一還原表頭欄位跟每一列品項
 function restoreQuoteDraft(draft) {
     restoringQuoteDraft = true;
+    savedQuoteFormContent = '';
     applyCompanyTheme(draft.company || 'yushin');
 
     document.getElementById('clientName').value = draft.clientName || '';
     document.getElementById('ordererName').value = draft.ordererName || '';
     document.getElementById('quoteDate').value = draft.quoteDate || '';
     document.getElementById('discountRateInput').value = draft.discountRate || 0;
-    document.getElementById('validDays').value = draft.validDays || 90;
+    document.getElementById('validDays').value = draft.validDays ?? salesFormValidDays();
     document.getElementById('quoteRemarks').value = draft.remarks || '';
 
     document.getElementById('quoteItems').innerHTML = '';
@@ -7191,7 +7785,7 @@ function collectCurrentQuoteRecord() {
             model: row.querySelector('.item-model').value, brand: quoteRowBrandValue(row),
             brandId: row.querySelector('.item-brand-id')?.value || brandIdForName(quoteRowBrandValue(row)),
             productLine: row.querySelector('.item-product-line').value, productType: row.querySelector('.item-product-type').value,
-            productId, productMasterMatched: !!productId, spec: row.querySelector('.item-spec').value,
+            productId, productMasterMatched: !!productId, unit: row.querySelector('.item-unit')?.value || '', spec: row.querySelector('.item-spec').value,
             ...quoteExtraDataFromRow(row), qty: row.querySelector('.qty').value,
             price: row.querySelector('.inc-price').value, exPrice: row.querySelector('.ex-price').value,
             subtotal: row.querySelector('.subtotal-inc').value
@@ -7574,11 +8168,9 @@ function persistQuoteOutputRecord(quoteData, outputLabel = '輸出') {
             quoteHistorySearchResults = quoteHistorySearchResults.map(row => row.id === saved.id ? saved : row);
             writeAppDataCache('quotes', myQuotesCache);
         }
-        if (!editingQuoteNo) {
-            setQuoteEditingContext(quoteData.quoteNo);
-            setQuoteOwnerSelection(quoteData, true);
-            saveQuoteDraft();
-        }
+        if (generation !== sessionDataGeneration) return;
+        globalThis.recordSalesFormSuccess?.(quoteData.ordererName, quoteData.items);
+        globalThis.finishQuoteDraftSave?.(quoteData);
         if (quoteData.sourceType === DOCUMENT_TYPES.FORECAST && quoteData.sourceId) {
             return db.collection('forecasts').doc(quoteData.sourceId).set({
                 linkedDocuments: firebase.firestore.FieldValue.arrayUnion(documentLink(DOCUMENT_TYPES.QUOTE, quoteData.quoteNo, 'created')),
@@ -8846,7 +9438,8 @@ window.markQuoteAsDeal = async function(quoteNo) {
                 brandId:sourceItem.brandId||priceMatch?.brandId||brandIdForName(brand),
                 productLine:sourceItem.productLine||priceMatch?.productLine||'',
                 productType:sourceItem.productType||priceMatch?.productType||'',
-                spec:sourceItem.spec||priceMatch?.spec||'', supplier:priceMatch?.supplier||'',
+                spec:sourceItem.spec||priceMatch?.spec||'', unit:sourceItem.unit||priceMatch?.unit||'',
+                origin:sourceItem.origin||priceMatch?.origin||'', hospitalItemCode:sourceItem.hospitalItemCode||'', supplier:priceMatch?.supplier||'',
                 qty:Number(sourceItem.qty||1), unitPrice:parseMoney(sourceItem.price||0),
                 procurementType:'PURCHASING_PO', fulfillmentType:'WAREHOUSE'
             });
@@ -8870,13 +9463,12 @@ window.markQuoteAsDeal = async function(quoteNo) {
             ownerUid:q.ownerUid||'',
             salesName:stripPhoneSuffix(q.salesName||''),
             salesCode:q.salesCode||salesCodeForName(q.salesName),
-            company:q.company||'',
-            invoiceTitle:q.clientName||''
+            company:q.company||''
         };
         const title=document.getElementById('orderModalTitle');
         if(title)title.innerText=`估價單 ${quoteNo} 成交 → 建立訂單`;
-        const invoice=document.getElementById('orderInvoiceTitle');
-        if(invoice)invoice.value=q.clientName||'';
+        setOrderEntryCompany(q.company, true);
+        confirmSalesFormCustomer('order');
         window.scrollTo({top:0,behavior:'smooth'});
     } catch(err) {
         alert('開啟訂單失敗：'+err.message + '\n請確認目前這筆資料及連線／權限，重試前先查詢作業結果；若持續失敗，請聯絡管理員。');
@@ -19827,8 +20419,9 @@ window.startNextQuote = async function() {
     ++quoteNoGeneration;
     setQuoteEditingContext('');
     setQuoteOutputStatus('');
+    localStorage.removeItem(quoteDraftStorageKey());
+    showQuoteDraftChoice(null);
     await resetQuoteFormForNextOne();
-    saveQuoteDraft();
 };
 
 async function resetQuoteFormForNextOne() {
@@ -19838,7 +20431,9 @@ async function resetQuoteFormForNextOne() {
     document.getElementById('clientName').value = '';
     document.getElementById('ordererName').value = '';
     document.getElementById('discountRateInput').value = 0;
-    document.getElementById('validDays').value = 90;
+    document.getElementById('validDays').value = salesFormValidDays();
+    activeQuoteOptionalFields = new Set();
+    clearSalesFormCustomer('quote');
     document.getElementById('quoteRemarks').value = '';
 
     document.getElementById('quoteItems').innerHTML = '';
@@ -24238,6 +24833,7 @@ async function createOrResumeNewOrder(data) {
         localStorage.setItem(key,orderId);
     }
     localStorage.setItem(key,orderId);
+    if (typeof resumedOrderOperation !== 'undefined') resumedOrderOperation = orderId;
     const linkForecast=!!forecast&&data.sourceType===DOCUMENT_TYPES.FORECAST&&data.sourceId===forecast.id;
     if(linkForecast)data.sourceDocumentSyncStatus='completed';
     return commitOrderCreation(orderId,data,{actorUid:currentUser?.uid,actorRole:currentUserRole,
@@ -24253,7 +24849,7 @@ function orderDraftFieldValue(id) {
 
 function collectOrderDraft() {
     return {
-        savedAt:new Date().toISOString(),
+        savedAt:new Date().toISOString(), draftId:orderEntryDraftId, actorRole:currentUserRole, company:orderEntryCompany(),
         ownerUid:orderDraftFieldValue('orderOwnerUid'),
         date:currentOrderCreationDate(),customerName:orderDraftFieldValue('orderCustomer'),
         itemCode:orderDraftFieldValue('orderItemCode'),itemName:orderDraftFieldValue('orderItemName'),itemNameEn:orderDraftFieldValue('orderItemNameEn'),productLine:orderDraftFieldValue('orderProductLine'),spec:orderDraftFieldValue('orderSpec'),
@@ -24264,6 +24860,7 @@ function collectOrderDraft() {
         fulfillmentType:orderDraftFieldValue('orderFulfillmentType')||'WAREHOUSE',warehouseId:orderDraftFieldValue('orderWarehouse'),
         transactionType:orderDraftFieldValue('orderTransactionType'),invoiceTitle:orderDraftFieldValue('orderInvoiceTitle'),
         productId:window._orderModalProductId||'',items:newOrderDraftItems,
+        unit:orderDraftFieldValue('orderUnit'), origin:orderDraftFieldValue('orderOrigin'), hospitalItemCode:orderDraftFieldValue('orderHospitalItemCode'),
         shippingInstructions:window.orderShippingInstructions?.()||{},
         sourceLink:window._orderModalSourceLink||null,
         quoteContext:window._orderModalQuoteContext||null,
@@ -24272,22 +24869,60 @@ function collectOrderDraft() {
     };
 }
 
-function readOrderDraft() {
+function readOrderDraft(pending = true) {
     try {
-        const value=JSON.parse(localStorage.getItem(orderDraftStorageKey())||'null');
-        return value&&typeof value==='object'?value:null;
+        const value = pending ? JSON.parse(localStorage.getItem(orderDraftStorageKey()) || 'null') : salesFormRead('order-draft');
+        return value && typeof value === 'object'
+            && (value.actorRole ? value.actorRole === currentUserRole : !pending || trueUserRole === currentUserRole)
+            && (pending || !salesFormRead('completed-order-drafts', []).includes(value.draftId)) ? value : null;
     } catch (_) { return null; }
 }
 
-function saveOrderDraft() {
-    if(restoringOrderDraft||!document.getElementById('orderModalOverlay')?.classList.contains('active'))return;
-    try { localStorage.setItem(orderDraftStorageKey(),JSON.stringify(collectOrderDraft())); }
-    catch (err) { console.warn('保存訂單重試資料失敗：',err); }
+let orderDraftAwaitingChoice = false;
+let resumedOrderOperation = '';
+let finishedOrderOpening = -1;
+let orderEntryDraftId = '';
+function saveOrderDraft({pending = false} = {}) {
+    if (!currentUser?.uid || restoringOrderDraft || orderDraftAwaitingChoice || finishedOrderOpening === orderModalOpenGeneration
+        || !document.getElementById('orderModalOverlay')?.classList.contains('active')) return;
+    if (!pending && (newOrderSaveInProgress || localStorage.getItem(pendingOrderCreateKey()))) return;
+    const draft = collectOrderDraft();
+    if (pending) {
+        localStorage.setItem(orderDraftStorageKey(), JSON.stringify(draft));
+    } else if (draft.customerName || draft.itemCode || draft.itemName || draft.remarks || draft.items.length || draft.sourceLink) {
+        salesFormWrite('order-draft', draft);
+    }
 }
 
 function clearSavedOrderDraft(options={}) {
     localStorage.removeItem(orderDraftStorageKey());
     if(options.clearPending) localStorage.removeItem(pendingOrderCreateKey());
+}
+
+window.orderEntryDraftAlreadyCommitted = () => salesFormRead('completed-order-drafts', []).includes(orderEntryDraftId);
+window.pendingSalesFormOperation = () => localStorage.getItem(pendingOrderCreateKey());
+window.saveUnsentOrderDraft = () => saveOrderDraft();
+window.markOrderFormFinished = opening => { finishedOrderOpening = opening; };
+window.clearCommittedOrderDraft = key => {
+    const draft = readOrderDraft();
+    try { localStorage.removeItem(key); } catch (_) {}
+    if (draft?.draftId) {
+        const completed = salesFormRead('completed-order-drafts', []);
+        salesFormWrite('completed-order-drafts', [draft.draftId, ...completed].slice(0, 20));
+        if (readOrderDraft(false)?.draftId === draft.draftId) salesFormWrite('order-draft', null);
+    }
+};
+
+function orderEntryCompany() {
+    return orderDraftFieldValue('orderCompany') || 'yushin';
+}
+
+function setOrderEntryCompany(company, lock = false) {
+    const select = document.getElementById('orderCompany');
+    if (!select) return;
+    select.value = Object.hasOwn(companyData, company) ? company : 'yushin';
+    select.disabled = lock;
+    refreshSalesFormPrices('order');
 }
 
 function setOrderModalItem(item={}) {
@@ -24296,6 +24931,10 @@ function setOrderModalItem(item={}) {
     document.getElementById('orderItemName').value=normalized.itemName||'';
     const nameEn=document.getElementById('orderItemNameEn');if(nameEn)nameEn.value=normalized.itemNameEn||'';
     const spec=document.getElementById('orderSpec');if(spec)spec.value=normalized.spec||'';
+    for (const [id,key] of [['orderUnit','unit'],['orderOrigin','origin'],['orderHospitalItemCode','hospitalItemCode']]) {
+        const field = document.getElementById(id);
+        if (field) field.value = normalized[key] || '';
+    }
     const productLineField=document.getElementById('orderProductLine');if(productLineField)productLineField.value=normalized.productLine||'';
     const codeInput=document.getElementById('orderItemCode');
     codeInput.dataset.productLine=normalized.productLine||'';
@@ -24309,7 +24948,7 @@ function setOrderModalItem(item={}) {
     if(normalized.brand)selectBrandInDropdown(document.getElementById('orderBrand'),normalized.brand);
     else document.getElementById('orderBrand').value='';
     onOrderBrandSelectChange();
-    if (normalized.productId) codeInput.dataset.autofillBrand=normalizeBrandLookupKey(resolveBrandName(normalized.brand||''));
+    // A draft or copied snapshot already specifies the intended brand.
     document.getElementById('orderQty').value=normalized.qty||1;
     document.getElementById('orderUnitPrice').value=normalized.unitPrice??'';
     document.getElementById('orderTotalPrice').value=normalized.totalPrice||0;
@@ -24326,15 +24965,17 @@ function setOrderModalItem(item={}) {
     refreshOrderWarehouseStock();
 }
 
-function restoreSavedOrderDraft(){
-    const draft=readOrderDraft();if(!draft)return;
+function restoreSavedOrderDraft(draft = readOrderDraft()){
+    if(!draft)return;
     restoringOrderDraft=true;
     try {
+        orderEntryDraftId = draft.draftId || orderEntryDraftId;
         requestedOrderOwnerUid = draft.ownerUid || '';
         window._orderModalSourceLink = draft.sourceLink || null;
         window._orderModalReturnReorder = draft.returnReorderSource || null;
         window._orderModalQuoteContext = draft.quoteContext || null;
         window._orderModalForecastContext = draft.forecastContext || null;
+        setOrderEntryCompany(draft.quoteContext?.company || draft.company, !!draft.quoteContext);
         populateOrderOwnerSelect();
         document.getElementById('orderDateInput').value=currentOrderCreationDate();
         document.getElementById('orderCustomer').value=draft.customerName||'';
@@ -24349,19 +24990,26 @@ function restoreSavedOrderDraft(){
         newOrderDraftItems=Array.isArray(draft.items)?draft.items.map(normalizeNewOrderItem):[];
         renderNewOrderDraftItems();
         checkNewOrderDraftProducts();
-        const title=document.getElementById('orderModalTitle');if(title)title.innerText='新增訂單（續傳未完成）';
+        confirmSalesFormCustomer('order', {preserve:true});
+        const title=document.getElementById('orderModalTitle');if(title)title.innerText=resumedOrderOperation?'恢復未完成訂單':'新增訂單';
     } finally { restoringOrderDraft=false; }
 }
 
-function updateOrderDraftRecoveryBanner(source = null) {
+function updateOrderDraftRecoveryBanner() {
     const banner = document.getElementById('orderDraftRecoveryBanner');
     const message = document.getElementById('orderDraftRecoveryMessage');
     if (!banner) return;
     const pendingId = localStorage.getItem(pendingOrderCreateKey());
     const draft = pendingId ? readOrderDraft() : null;
-    const shouldShow = !source && !!pendingId && !!draft;
+    const shouldShow = !!pendingId;
     banner.style.display = shouldShow ? '' : 'none';
     if (!shouldShow || !message) return;
+    const resume = document.getElementById('resumeOrderDraftBtn');
+    if (resume) resume.disabled = !draft;
+    if (!draft) {
+        message.textContent = '有一筆建單結果待確認。請以原操作身分確認訂單清單，或查核後放棄重試。';
+        return;
+    }
     const savedAt = draft.savedAt ? new Date(draft.savedAt) : null;
     const timeText = savedAt && !Number.isNaN(savedAt.getTime())
         ? savedAt.toLocaleString('zh-TW', { hour12:false })
@@ -24372,13 +25020,20 @@ function updateOrderDraftRecoveryBanner(source = null) {
 }
 
 window.restoreSavedOrderDraftFromBanner = function() {
+    const pending = localStorage.getItem(pendingOrderCreateKey());
+    if (!pending || !readOrderDraft()) return;
+    resumedOrderOperation = pending;
+    orderDraftAwaitingChoice = false;
+    setOrderDraftChoice(null);
     populateOrderBrandDropdown();
     populateOrderOwnerSelect();
     restoreSavedOrderDraft();
     const banner = document.getElementById('orderDraftRecoveryBanner');
     if (banner) banner.style.display = 'none';
     const draft = readOrderDraft();
+    const opening = orderModalOpenGeneration;
     loadWarehouseMaster().then(() => {
+        if (opening !== orderModalOpenGeneration) return;
         populateOrderWarehouseOptions(draft?.warehouseId || '');
         refreshOrderWarehouseStock();
     }).catch(err => console.warn('恢復訂單草稿時讀取倉庫失敗：', err));
@@ -24387,23 +25042,29 @@ window.restoreSavedOrderDraftFromBanner = function() {
 window.discardSavedOrderDraftFromBanner = async function() {
     const button = document.getElementById('discardOrderDraftBtn');
     const pendingId = localStorage.getItem(pendingOrderCreateKey());
+    const scope = salesFormScope(), opening = orderModalOpenGeneration;
     if (button) {
         button.disabled = true;
         button.textContent = '確認中…';
     }
     try {
         if (pendingId) {
+            const stored = JSON.parse(localStorage.getItem(orderDraftStorageKey()) || 'null');
+            if (stored?.actorRole && stored.actorRole !== currentUserRole) throw Error('請切換回原操作角色。');
             const snapshot = await firestoreReadWithTimeout(
                 db.collection('orders').doc(pendingId).get(),
                 '確認未完成訂單'
             );
+            if (scope !== salesFormScope() || opening !== orderModalOpenGeneration || pendingId !== localStorage.getItem(pendingOrderCreateKey())) return;
             if (snapshot.exists) {
                 alert('這筆訂單已經存在雲端，為避免重複下單，系統不會直接清除續傳資料。請先回訂單列表確認該筆訂單。');
                 return;
             }
         }
         clearSavedOrderDraft({ clearPending:true });
+        resumedOrderOperation = '';
         updateOrderDraftRecoveryBanner();
+        setOrderDraftChoice(readOrderDraft(false));
         showActionFeedback('未完成訂單重試資料已清除。');
     } catch (err) {
         alert('目前無法確認未完成訂單狀態，為避免資料重複，暫不清除：' + (err?.message || err));
@@ -24431,7 +25092,7 @@ function normalizeNewOrderItem(item = {}) {
         brand,brandId:match?.brandId||item.brandId||brandIdForName(brand),qty,orderedQty:qty,unitPrice,totalPrice:qty*unitPrice,
         productId,productLine:match?.productLine||item.productLine||'',productType,serviceKind,
         productMasterMatched:!!productId && (!!match || item.productMasterMatched === true),
-        supplier:item.supplier||match?.supplier||'',spec:match?.spec||item.spec||'',
+        supplier:item.supplier||match?.supplier||'',spec:item.spec ?? match?.spec ?? '',
         procurementType:item.procurementType||'PURCHASING_PO', fulfillmentType:item.fulfillmentType||'WAREHOUSE',
         warehouseId:(item.fulfillmentType||'WAREHOUSE')==='WAREHOUSE' && String(productType).trim().toUpperCase()!=='SERVICE' ? String(item.warehouseId||'') : ''
     };
@@ -24440,6 +25101,9 @@ function normalizeNewOrderItem(item = {}) {
 function currentOrderModalItem() {
     const codeInput=document.getElementById('orderItemCode');
     const item={supplier:document.getElementById('orderSelfSupplier')?.value.trim()||'',itemCode:codeInput.value,itemName:document.getElementById('orderItemName').value,itemNameEn:document.getElementById('orderItemNameEn')?.value||'',productLine:codeInput.dataset.productLine||document.getElementById('orderProductLine')?.value||'',productType:codeInput.dataset.productType||'',serviceKind:codeInput.dataset.serviceKind||'',productMasterMatched:codeInput.dataset.productMasterMatched==='1',productCheckStatus:codeInput.dataset.productCheckStatus||'',spec:document.getElementById('orderSpec')?.value||'',brand:getBrandFieldValue('orderBrand','orderBrandOther'),qty:document.getElementById('orderQty').value,unitPrice:document.getElementById('orderUnitPrice').value,procurementType:document.getElementById('orderProcurementType')?.value||'PURCHASING_PO',fulfillmentType:document.getElementById('orderFulfillmentType')?.value||'WAREHOUSE',warehouseId:document.getElementById('orderWarehouse')?.value||'',productId:window._orderModalProductId||''};
+    item.unit=document.getElementById('orderUnit')?.value||'';
+    item.origin=document.getElementById('orderOrigin')?.value||'';
+    item.hospitalItemCode=document.getElementById('orderHospitalItemCode')?.value||'';
     item.selfOrderConfirmed=document.getElementById('orderSelfOrderConfirmed')?.value==='confirmed';
     item.deliveryPlan=window.orderShippingInstructions?.()||{};
     item.deliveryCustomerName=document.getElementById('orderCustomer')?.value.trim()||'';
@@ -24515,7 +25179,7 @@ window.editNewOrderDraftItem=function(index){
     renderNewOrderDraftItems();
     checkNewOrderDraftProducts();
 };
-window.removeNewOrderDraftItem=function(index){newOrderDraftItems.splice(index,1);renderNewOrderDraftItems();};
+window.removeNewOrderDraftItem=function(index){newOrderDraftItems.splice(index,1);renderNewOrderDraftItems();saveOrderDraft();};
 window.addCurrentOrderItemToDraft=function(){
     const item=currentOrderModalItem();
     const validation=globalThis.YushinOrderEntry.validateItem(item);
@@ -24526,7 +25190,7 @@ window.addCurrentOrderItemToDraft=function(){
     const duplicateIndex=newOrderDraftItems.findIndex(existing=>globalThis.YushinOrderEntry.sameDraftItem(existing,item));
     if(duplicateIndex>=0){newOrderDraftItems[duplicateIndex]={...newOrderDraftItems[duplicateIndex],qty:Number(newOrderDraftItems[duplicateIndex].qty||0)+Number(item.qty||0)};newOrderDraftItems[duplicateIndex].totalPrice=Number(newOrderDraftItems[duplicateIndex].qty||0)*Number(newOrderDraftItems[duplicateIndex].unitPrice||0);}
     else {if(newOrderDraftItems.length>=MAX_ORDER_ITEMS){alert('每張訂單最多 15 個品項，請另建訂單。');return;}newOrderDraftItems.push(item);}renderNewOrderDraftItems();
-    ['orderItemCode','orderItemName','orderItemNameEn','orderProductLine','orderSpec'].forEach(id=>{const el=document.getElementById(id);if(el)el.value='';});
+    ['orderItemCode','orderItemName','orderItemNameEn','orderProductLine','orderSpec','orderOrigin','orderHospitalItemCode','orderUnit'].forEach(id=>{const el=document.getElementById(id);if(el)el.value='';});
     const nextCodeInput=document.getElementById('orderItemCode');
     if(nextCodeInput.dataset.autofillBrand){document.getElementById('orderBrand').value='';onOrderBrandSelectChange();}
     const nextSelfStatus=document.getElementById('orderSelfOrderConfirmed');if(nextSelfStatus)nextSelfStatus.value=window.defaultOrderEntrySelfOrderStatus?.()||'pending';
@@ -24536,11 +25200,37 @@ window.addCurrentOrderItemToDraft=function(){
     clearQuickProductButton(nextCodeInput);clearProductMatchChoices(nextCodeInput);
     renderNewOrderDraftItems();
     document.getElementById('orderQty').value=1;document.getElementById('orderUnitPrice').value='';document.getElementById('orderTotalPrice').value=0;window._orderModalProductId='';
+    window.clearSalesFormPrices?.(document.getElementById('orderUnitPrice'));
+    window.saveUnsentOrderDraft?.();
+};
+
+function setOrderDraftChoice(draft) {
+    orderDraftAwaitingChoice = !!draft;
+    const banner = document.getElementById('orderUnsentDraftChoice');
+    if (!banner) return;
+    banner.hidden = !draft;
+    if (draft) document.getElementById('orderUnsentDraftMessage').textContent = salesFormDraftMessage(draft);
+}
+
+window.chooseOrderDraft = function(resume) {
+    const draft = readOrderDraft(false);
+    if (localStorage.getItem(pendingOrderCreateKey())) return;
+    setOrderDraftChoice(null);
+    if (resume && draft) {
+        populateOrderBrandDropdown();
+        restoreSavedOrderDraft(draft);
+    } else salesFormWrite('order-draft', null);
 };
 
 window.openOrderModal = function(source = null) {
     window._orderModalReturnReorder = null;
     window._orderModalForecastContext = null;
+    window._orderModalQuoteContext = null;
+    resumedOrderOperation = '';
+    salesFormCustomerConfirmed.order = '';
+    salesFormCustomerRequests.order++;
+    orderEntryDraftId = crypto.randomUUID();
+    setOrderDraftChoice(null);
     const overlay = document.getElementById('orderModalOverlay');
     if (!overlay) return;
     const openingGeneration = ++orderModalOpenGeneration;
@@ -24563,7 +25253,7 @@ window.openOrderModal = function(source = null) {
     const title = document.getElementById('orderModalTitle');
     if (title) title.innerText = source?.sourceType === DOCUMENT_TYPES.FORECAST ? 'Forecast 轉訂單' : '新增訂單';
     document.getElementById('orderDateInput').value = currentOrderCreationDate();
-    ['orderCustomer', 'orderBrand', 'orderBrandOther', 'orderItemCode', 'orderItemName', 'orderItemNameEn', 'orderProductLine', 'orderSpec', 'orderInvoiceTitle'].forEach(id => {
+    ['orderCustomer', 'orderBrand', 'orderBrandOther', 'orderItemCode', 'orderItemName', 'orderItemNameEn', 'orderProductLine', 'orderSpec', 'orderInvoiceTitle', 'orderOrigin', 'orderHospitalItemCode', 'orderUnit'].forEach(id => {
         const field = document.getElementById(id);
         if (field) field.value = '';
     });
@@ -24591,6 +25281,10 @@ window.openOrderModal = function(source = null) {
         ? { sourceType: source.sourceType, sourceId: source.sourceId }
         : null;
     window._orderModalProductId = source?.productId || '';
+    setOrderEntryCompany(source?.company || salesFormCompany());
+    document.getElementById('invoiceTitleChoices')?.replaceChildren();
+    updateOrderDraftRecoveryBanner();
+    if (!source && !localStorage.getItem(pendingOrderCreateKey())) setOrderDraftChoice(readOrderDraft(false));
 
     if (source) {
         document.getElementById('orderCustomer').value = source.customerName || '';
@@ -24600,7 +25294,10 @@ window.openOrderModal = function(source = null) {
         codeInput.dataset.productType = source.productType || '';
         codeInput.dataset.serviceKind = source.serviceKind || '';
         codeInput.dataset.matchedProductCode=normalizeItemCodeLoose(source.itemCode||'');
-        if (source.productId) codeInput.dataset.autofillBrand=normalizeBrandLookupKey(resolveBrandName(source.brand||''));
+        for (const [id,key] of [['orderUnit','unit'],['orderOrigin','origin'],['orderHospitalItemCode','hospitalItemCode']]) {
+            const field = document.getElementById(id);
+            if (field) field.value = source[key] || '';
+        }
         codeInput.dataset.preserveOrderPriceCode=normalizeItemCodeLoose(source.itemCode||'');
         codeInput.dataset.productCheckStatus='checking';
         codeInput.dataset.productMasterMatched = (source.productMasterMatched === true || !!source.productId) ? '1' : '0';
@@ -24640,7 +25337,6 @@ window.openOrderModal = function(source = null) {
             onOrderBrandSelectChange();
         }
         populateOrderCustomerSuggestions();
-        updateOrderDraftRecoveryBanner(source);
         if(source?.itemCode && document.getElementById('orderItemCode').value===source.itemCode) onOrderItemCodeChange(document.getElementById('orderItemCode'));
         checkNewOrderDraftProducts();
 
@@ -24676,33 +25372,22 @@ window.queueCustomerMasterSuggestions = function(value) {
     customerMasterSuggestionTimer = scheduleListSearch(customerMasterSuggestionTimer, () => searchCustomerMasterSuggestions(raw));
 };
 
+function readCustomerSuggestions(keyword) {
+    const prefix = customerIdForName(keyword);
+    return salesFormQuery(['customer-prefix', prefix], async () => {
+        const snapshot = await firestoreReadWithTimeout(db.collection('customers')
+            .orderBy(firebase.firestore.FieldPath.documentId())
+            .startAt(prefix).endAt(prefix + '\uf8ff').limit(20).get(), '客戶主檔建議');
+        return snapshot.docs.map(doc => doc.data()).filter(item => item.active !== false && item.name).map(item => item.name);
+    });
+}
+
 async function searchCustomerMasterSuggestions(raw) {
-    const keyword = String(raw || '').trim();
-    if (keyword.length < 2) return;
+    const generation = sessionDataGeneration;
     try {
-        // Customer Master 的 document id 由標準化客戶名稱產生，因此可用 documentId 前綴查詢，
-        // 不需要為了自動完成載入整個 customers collection。
-        const prefix = customerIdForName(keyword);
-        const snapshot = await firestoreReadWithTimeout(
-            db.collection('customers')
-                .orderBy(firebase.firestore.FieldPath.documentId())
-                .startAt(prefix)
-                .endAt(prefix + '\uf8ff')
-                .limit(20)
-                .get(),
-            '客戶主檔建議'
-        );
-        // 使用者可能在等待期間繼續輸入；舊查詢結果不可覆蓋新的關鍵字。
-        const currentValues = [
-            document.getElementById('orderCustomer')?.value,
-            document.getElementById('eqCustomer')?.value
-        ].map(value => String(value || '').trim());
-        if (!currentValues.includes(keyword)) return;
-        customerMasterSuggestionResults = snapshot.docs
-            .map(doc => ({ id: doc.id, ...doc.data() }))
-            .filter(item => item.active !== false && item.name)
-            .map(item => item.name)
-            .slice(0, 20);
+        const names = await readCustomerSuggestions(raw);
+        if (generation !== sessionDataGeneration || document.getElementById('eqCustomer')?.value.trim() !== raw) return;
+        customerMasterSuggestionResults = names;
         populateOrderCustomerSuggestions();
     } catch (err) {
         console.warn('客戶主檔建議查詢失敗：', err);
@@ -24715,14 +25400,7 @@ function populateOrderCustomerSuggestions() {
     const customersByKey = new Map();
     // 空白欄位只提供少量近期候選；完整客戶資料由輸入 2 個字後查 Customer Master。
     // 這樣歷史訂單／估價／儀器增加後，開啟表單不會為了 datalist 掃完整快取與整份 DOM。
-    const names = [
-        ...getRecentCustomerNames(),
-        ...customerMasterSuggestionResults,
-        ...ordersCache.slice(0, 20).map(order => order.customerName),
-        ...equipmentList.slice(0, 20).map(equipment => equipment.customerName),
-        ...myQuotesCache.slice(0, 20).map(quote => quote.clientName),
-        ...myQuotesCache.slice(0, 20).map(quote => quote.ordererName)
-    ];
+    const names = [...getRecentCustomerNames(), ...customerMasterSuggestionResults];
     names.forEach(value => {
         const name = String(value || '').trim();
         if (!name) return;
@@ -24737,27 +25415,16 @@ function populateOrderCustomerSuggestions() {
         });
 }
 
-const RECENT_CUSTOMERS_STORAGE_KEY = 'recent_customer_names_v1';
-
-function customerNameKey(value) {
-    return String(value || '').trim().normalize('NFKC').replace(/\s+/g, ' ').toLocaleLowerCase();
-}
-
 function getRecentCustomerNames() {
-    try {
-        const saved = JSON.parse(localStorage.getItem(RECENT_CUSTOMERS_STORAGE_KEY) || '[]');
-        return Array.isArray(saved) ? saved.map(value => String(value || '').trim()).filter(Boolean).slice(0, 20) : [];
-    } catch (_) {
-        return [];
-    }
+    return salesFormRead('customers', [], true).slice(0, 20);
 }
 
 function rememberRecentCustomerName(value) {
     const name = String(value || '').trim();
     if (!name) return;
-    const key = customerNameKey(name);
-    const recent = getRecentCustomerNames().filter(item => customerNameKey(item) !== key);
-    localStorage.setItem(RECENT_CUSTOMERS_STORAGE_KEY, JSON.stringify([name, ...recent].slice(0, 20)));
+    const key = normalizeCustomerKey(name);
+    const recent = getRecentCustomerNames().filter(item => normalizeCustomerKey(item) !== key);
+    salesFormWrite('customers', [name, ...recent].slice(0, 20), true);
     populateOrderCustomerSuggestions();
 }
 
@@ -24768,7 +25435,7 @@ window.reorderAfterReturn = function(orderId) {
         alert('請先由倉庫確認退貨實收，再從原訂單重新下單。');return;
     }
     window.closeDeliveryModal?.();
-    openOrderModal();
+    openOrderModal({company: source.company});
     window._orderModalReturnReorder={orderId};
     document.getElementById('orderModalTitle').innerText='退貨後重新下單';
     document.getElementById('orderCustomer').value=source.customerName||'';
@@ -24785,7 +25452,7 @@ window.copyOrderAsNew = function(orderId) {
         alert('找不到要複製的訂單，請重新整理後再試。');
         return;
     }
-    openOrderModal();
+    openOrderModal({company: source.company});
     if (['admin','purchaser'].includes(currentUserRole)) {
         requestedOrderOwnerUid = source.ownerUid || '';
         populateOrderOwnerSelect();
@@ -24811,6 +25478,7 @@ window.copyOrderAsNew = function(orderId) {
 };
 
 window.closeOrderModal = function(options = {}) {
+    saveOrderDraft();
     orderModalOpenGeneration++;
     document.getElementById('orderModalOverlay').classList.remove('active');
     if (!options.preserveSource) {
@@ -24848,6 +25516,20 @@ function showActionFeedback(message, type = 'success') {
 
 window.saveNewOrder = function() {
     if (newOrderSaveInProgress || document.getElementById('saveNewOrderBtn')?.disabled) return;
+    if (typeof orderDraftAwaitingChoice !== 'undefined' && orderDraftAwaitingChoice) {
+        document.querySelector('#orderUnsentDraftChoice button')?.focus();
+        return;
+    }
+    if (window.orderEntryDraftAlreadyCommitted?.()) {
+        alert('這張草稿已在另一個分頁建立訂單，請到訂單清單確認。');
+        return;
+    }
+    const pendingId = window.pendingSalesFormOperation?.();
+    if (pendingId && pendingId !== resumedOrderOperation) {
+        alert('請先確認上一筆建單結果，再建立新訂單。');
+        document.querySelector('#orderDraftRecoveryBanner button')?.focus();
+        return;
+    }
     const fulfillmentType=document.getElementById('orderFulfillmentType')?.value||'WAREHOUSE';
     const warehouseId=fulfillmentType==='DIRECT_SHIP'?'':document.getElementById('orderWarehouse')?.value||'';
     const sharedPlan=window.orderShippingInstructions?.()||{};
@@ -24914,7 +25596,7 @@ window.saveNewOrder = function() {
         orderDate: currentOrderCreationDate(),
         createdAt: new Date().toISOString(),
         ...commercialCreatorFields(),
-        company: window._orderModalQuoteContext?.company || '',
+        company: window._orderModalQuoteContext?.company || orderEntryCompany(),
         customerName: document.getElementById('orderCustomer').value.trim(),
         remarks:document.getElementById('orderRemarks')?.value.trim()||'',
         customerId: customerIdForName(document.getElementById('orderCustomer').value.trim()),
@@ -24974,7 +25656,7 @@ window.saveNewOrder = function() {
     if (priceMatch) {
         data.productId = priceMatch.productId || stableProductId(priceMatch);
         data.supplier = priceMatch.supplier || '';
-        data.spec = priceMatch.spec || '';
+        data.spec = firstItem.spec || priceMatch.spec || '';
     }
     ensureOrderItemCompatibility(data);
     data.searchTokens = buildFullHistorySearchTokens('order', data);
@@ -24991,7 +25673,7 @@ window.saveNewOrder = function() {
     const savingUid=currentUser?.uid;
     const savedDraftKey=orderDraftStorageKey();
     const savedPendingKey=pendingOrderCreateKey();
-    saveOrderDraft();
+    try { saveOrderDraft({pending:true}); } catch (err) { alert('無法保存建單重試資料，請確認瀏覽器儲存空間。'); return; }
     newOrderSaveInProgress = true;
     if (saveButton) { saveButton.disabled = true; saveButton.innerText = '建立中…'; }
     let createdOrderId = '';
@@ -25005,14 +25687,19 @@ window.saveNewOrder = function() {
         // 正式文件確認寫入後鎖住本次送出；庫存與來源文件同步使用獨立快照。
         pendingOrderReservationIds.add(docRef.id);
         if(currentUser?.uid===savingUid){
-            rememberRecentCustomerName(data.customerName);
+            if (window.recordSalesFormSuccess) window.recordSalesFormSuccess(data.customerName, data.items || [data]);
+            else rememberRecentCustomerName(data.customerName);
             const savedOrder = { id:docRef.id, ...data };
             ordersCache = [savedOrder, ...ordersCache.filter(order=>order.id!==docRef.id)]
                 .sort((a,b)=>(b.orderDate||'').localeCompare(a.orderDate||''));
             writeAppDataCache('orders',ordersCache);
             renderOrdersList();
-            if(localStorage.getItem(savedPendingKey)===docRef.id)localStorage.removeItem(savedPendingKey);
+            if(localStorage.getItem(savedPendingKey)===docRef.id){
+                localStorage.removeItem(savedPendingKey);
+                window.clearCommittedOrderDraft?.(savedDraftKey);
+            }
             if(savingGeneration===orderModalOpenGeneration){
+                window.markOrderFormFinished?.(savingGeneration);
                 localStorage.removeItem(savedDraftKey);
                 const status = document.getElementById('newOrderSaveStatus');
                 if (status) status.textContent = '訂單資料已儲存。';
@@ -25034,7 +25721,6 @@ window.saveNewOrder = function() {
             throw new Error(`訂單已建立，但庫存預留未完成：${reservationErr?.message||reservationErr}。請從訂單清單重試同步，勿重複建立。`);
         }
         data.inventoryProductKey = inventoryProductKey(data);
-        rememberRecentCustomerName(data.customerName);
         const quoteSyncError=await syncNewOrderSourceDocuments(docRef.id,data,savingUid);
         pendingOrderReservationIds.delete(docRef.id);
         if(currentUser?.uid!==savingUid)return;
@@ -27041,6 +27727,7 @@ function cacheProductLookupItem(item) {
 
 async function findProductsByCode(value, options = {}) {
     const normalized = normalizeItemCodeLoose(value);
+    const generation = globalThis.captureSalesFormEdits?.([]);
     if (!normalized) return [];
     if (productCodeMatchCache.has(normalized)) return productCodeMatchCache.get(normalized);
     try {
@@ -27051,6 +27738,7 @@ async function findProductsByCode(value, options = {}) {
             let query = db.collection('products').where('normalizedPartNo', '==', normalized).limit(50);
             if (cursor) query = query.startAfter(cursor);
             const snapshot = await firestoreReadWithTimeout(query.get(), '產品主檔貨號查詢');
+            if (generation && !generation.current()) return [];
             active.push(...snapshot.docs.map(productMasterDocToPriceItem)
                 .filter(item => item.status !== 'INACTIVE' && item.active !== false));
             if (snapshot.size < 50) break;
@@ -27084,15 +27772,15 @@ async function findProductByCode(value, preferredBrand = '') {
     return selectProductCodeMatch(await findProductsByCode(value), preferredBrand);
 }
 
-function applyQuoteProductMatch(row, match) {
+function applyQuoteProductMatch(row, match, edits = {}) {
     if (!row || !match) return false;
 
     const codeInput = row.querySelector('.item-model');
     const lookupBrand = productLookupBrand(codeInput, quoteRowBrandValue(row));
     codeInput.dataset.matchedProductCode = normalizeItemCodeLoose(match.model || codeInput.value);
     if (!lookupBrand) codeInput.dataset.autofillBrand = normalizeBrandLookupKey(resolveBrandName(match.brand || ''));
-    row.querySelector('.item-en').value = match.nameEn || '';
-    row.querySelector('.item-cn').value = match.nameCn || '';
+    if (!edits['.item-en']) row.querySelector('.item-en').value = match.nameEn || '';
+    if (!edits['.item-cn']) row.querySelector('.item-cn').value = match.nameCn || '';
     row.querySelector('.item-model').value = match.model || row.querySelector('.item-model').value || '';
 
     const brandSelect = row.querySelector('.item-brand');
@@ -27106,10 +27794,15 @@ function applyQuoteProductMatch(row, match) {
     row.querySelector('.item-product-id').value = match.productId || stableProductId(match);
     const brandIdInput = row.querySelector('.item-brand-id');
     if (brandIdInput) brandIdInput.value = match.brandId || brandIdForName(match.brand || '');
-    row.querySelector('.item-spec').value = match.spec || match.specification || '';
+    if (!edits['.item-spec']) row.querySelector('.item-spec').value = match.spec || match.specification || '';
 
     const priceInput = row.querySelector('.inc-price');
-    if (priceInput && match.price !== undefined && match.price !== null && String(match.price).trim() !== '') {
+    for (const [selector, value] of [['.item-unit', match.unit], ['.item-origin', match.origin], ['.item-lead-time', match.leadTime]]) {
+        const field = row.querySelector(selector);
+        if (field && !edits[selector]) field.value = value || '';
+    }
+    if (edits['.inc-price']) calculateTotals();
+    else if (priceInput && match.price !== undefined && match.price !== null && String(match.price).trim() !== '') {
         priceInput.value = match.price;
         onIncPriceChange(priceInput);
     } else {
@@ -27117,13 +27810,15 @@ function applyQuoteProductMatch(row, match) {
         else calculateTotals();
     }
     refreshQuoteWarehouseStock(row);
+    window.showSalesFormPrices?.('quote', match, priceInput);
+    window.applySalesFormHospitalCode?.('quote', match, row);
     return true;
 }
 
 window.onItemModelInput = function(input) {
     clearTimeout(quoteProductChecks.get(input)?.timer);
     clearChangedProductDetails(input, 'quote');
-    queueProductCodeSuggestions(input.value);
+    window.clearSalesFormPrices?.(input.closest('tr')?.querySelector('.inc-price'));
     clearQuickProductButton(input);
     clearProductMatchChoices(input);
     const row = input.closest('tr');
@@ -27132,7 +27827,8 @@ window.onItemModelInput = function(input) {
         const field = row?.querySelector(key); if (field) field.value = '';
     });
     input.dataset.autofillStatus = input.value.trim() ? 'checking' : '';
-    const check = {};
+    const check = {scope: window.captureSalesFormEdits?.(
+        ['.item-cn','.item-en','.item-spec','.inc-price','.item-origin','.item-lead-time'], row)};
     quoteProductChecks.set(input, check);
     if (input.value.trim()) check.timer = setTimeout(() => onItemModelChange(input), 180);
 };
@@ -27289,6 +27985,8 @@ function productMasterDocToPriceItem(doc) {
         serviceKind: data.serviceKind || '',
         spec: data.specification || data.spec || '',
         unit: data.unit || data.uom || '',
+        origin: data.origin || data.countryOfOrigin || '',
+        leadTime: data.leadTime || '',
         price: priceListActive ? (data.listPrice ?? data.price ?? 0) : 0,
         priceListActive,
         supplier: data.supplier || '',

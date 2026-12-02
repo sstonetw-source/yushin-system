@@ -37,6 +37,7 @@ async function createOrResumeNewOrder(data) {
         localStorage.setItem(key,orderId);
     }
     localStorage.setItem(key,orderId);
+    if (typeof resumedOrderOperation !== 'undefined') resumedOrderOperation = orderId;
     const linkForecast=!!forecast&&data.sourceType===DOCUMENT_TYPES.FORECAST&&data.sourceId===forecast.id;
     if(linkForecast)data.sourceDocumentSyncStatus='completed';
     return commitOrderCreation(orderId,data,{actorUid:currentUser?.uid,actorRole:currentUserRole,
@@ -52,7 +53,7 @@ function orderDraftFieldValue(id) {
 
 function collectOrderDraft() {
     return {
-        savedAt:new Date().toISOString(),
+        savedAt:new Date().toISOString(), draftId:orderEntryDraftId, actorRole:currentUserRole, company:orderEntryCompany(),
         ownerUid:orderDraftFieldValue('orderOwnerUid'),
         date:currentOrderCreationDate(),customerName:orderDraftFieldValue('orderCustomer'),
         itemCode:orderDraftFieldValue('orderItemCode'),itemName:orderDraftFieldValue('orderItemName'),itemNameEn:orderDraftFieldValue('orderItemNameEn'),productLine:orderDraftFieldValue('orderProductLine'),spec:orderDraftFieldValue('orderSpec'),
@@ -63,6 +64,7 @@ function collectOrderDraft() {
         fulfillmentType:orderDraftFieldValue('orderFulfillmentType')||'WAREHOUSE',warehouseId:orderDraftFieldValue('orderWarehouse'),
         transactionType:orderDraftFieldValue('orderTransactionType'),invoiceTitle:orderDraftFieldValue('orderInvoiceTitle'),
         productId:window._orderModalProductId||'',items:newOrderDraftItems,
+        unit:orderDraftFieldValue('orderUnit'), origin:orderDraftFieldValue('orderOrigin'), hospitalItemCode:orderDraftFieldValue('orderHospitalItemCode'),
         shippingInstructions:window.orderShippingInstructions?.()||{},
         sourceLink:window._orderModalSourceLink||null,
         quoteContext:window._orderModalQuoteContext||null,
@@ -71,22 +73,60 @@ function collectOrderDraft() {
     };
 }
 
-function readOrderDraft() {
+function readOrderDraft(pending = true) {
     try {
-        const value=JSON.parse(localStorage.getItem(orderDraftStorageKey())||'null');
-        return value&&typeof value==='object'?value:null;
+        const value = pending ? JSON.parse(localStorage.getItem(orderDraftStorageKey()) || 'null') : salesFormRead('order-draft');
+        return value && typeof value === 'object'
+            && (value.actorRole ? value.actorRole === currentUserRole : !pending || trueUserRole === currentUserRole)
+            && (pending || !salesFormRead('completed-order-drafts', []).includes(value.draftId)) ? value : null;
     } catch (_) { return null; }
 }
 
-function saveOrderDraft() {
-    if(restoringOrderDraft||!document.getElementById('orderModalOverlay')?.classList.contains('active'))return;
-    try { localStorage.setItem(orderDraftStorageKey(),JSON.stringify(collectOrderDraft())); }
-    catch (err) { console.warn('保存訂單重試資料失敗：',err); }
+let orderDraftAwaitingChoice = false;
+let resumedOrderOperation = '';
+let finishedOrderOpening = -1;
+let orderEntryDraftId = '';
+function saveOrderDraft({pending = false} = {}) {
+    if (!currentUser?.uid || restoringOrderDraft || orderDraftAwaitingChoice || finishedOrderOpening === orderModalOpenGeneration
+        || !document.getElementById('orderModalOverlay')?.classList.contains('active')) return;
+    if (!pending && (newOrderSaveInProgress || localStorage.getItem(pendingOrderCreateKey()))) return;
+    const draft = collectOrderDraft();
+    if (pending) {
+        localStorage.setItem(orderDraftStorageKey(), JSON.stringify(draft));
+    } else if (draft.customerName || draft.itemCode || draft.itemName || draft.remarks || draft.items.length || draft.sourceLink) {
+        salesFormWrite('order-draft', draft);
+    }
 }
 
 function clearSavedOrderDraft(options={}) {
     localStorage.removeItem(orderDraftStorageKey());
     if(options.clearPending) localStorage.removeItem(pendingOrderCreateKey());
+}
+
+window.orderEntryDraftAlreadyCommitted = () => salesFormRead('completed-order-drafts', []).includes(orderEntryDraftId);
+window.pendingSalesFormOperation = () => localStorage.getItem(pendingOrderCreateKey());
+window.saveUnsentOrderDraft = () => saveOrderDraft();
+window.markOrderFormFinished = opening => { finishedOrderOpening = opening; };
+window.clearCommittedOrderDraft = key => {
+    const draft = readOrderDraft();
+    try { localStorage.removeItem(key); } catch (_) {}
+    if (draft?.draftId) {
+        const completed = salesFormRead('completed-order-drafts', []);
+        salesFormWrite('completed-order-drafts', [draft.draftId, ...completed].slice(0, 20));
+        if (readOrderDraft(false)?.draftId === draft.draftId) salesFormWrite('order-draft', null);
+    }
+};
+
+function orderEntryCompany() {
+    return orderDraftFieldValue('orderCompany') || 'yushin';
+}
+
+function setOrderEntryCompany(company, lock = false) {
+    const select = document.getElementById('orderCompany');
+    if (!select) return;
+    select.value = Object.hasOwn(companyData, company) ? company : 'yushin';
+    select.disabled = lock;
+    refreshSalesFormPrices('order');
 }
 
 function setOrderModalItem(item={}) {
@@ -95,6 +135,10 @@ function setOrderModalItem(item={}) {
     document.getElementById('orderItemName').value=normalized.itemName||'';
     const nameEn=document.getElementById('orderItemNameEn');if(nameEn)nameEn.value=normalized.itemNameEn||'';
     const spec=document.getElementById('orderSpec');if(spec)spec.value=normalized.spec||'';
+    for (const [id,key] of [['orderUnit','unit'],['orderOrigin','origin'],['orderHospitalItemCode','hospitalItemCode']]) {
+        const field = document.getElementById(id);
+        if (field) field.value = normalized[key] || '';
+    }
     const productLineField=document.getElementById('orderProductLine');if(productLineField)productLineField.value=normalized.productLine||'';
     const codeInput=document.getElementById('orderItemCode');
     codeInput.dataset.productLine=normalized.productLine||'';
@@ -108,7 +152,7 @@ function setOrderModalItem(item={}) {
     if(normalized.brand)selectBrandInDropdown(document.getElementById('orderBrand'),normalized.brand);
     else document.getElementById('orderBrand').value='';
     onOrderBrandSelectChange();
-    if (normalized.productId) codeInput.dataset.autofillBrand=normalizeBrandLookupKey(resolveBrandName(normalized.brand||''));
+    // A draft or copied snapshot already specifies the intended brand.
     document.getElementById('orderQty').value=normalized.qty||1;
     document.getElementById('orderUnitPrice').value=normalized.unitPrice??'';
     document.getElementById('orderTotalPrice').value=normalized.totalPrice||0;
@@ -125,15 +169,17 @@ function setOrderModalItem(item={}) {
     refreshOrderWarehouseStock();
 }
 
-function restoreSavedOrderDraft(){
-    const draft=readOrderDraft();if(!draft)return;
+function restoreSavedOrderDraft(draft = readOrderDraft()){
+    if(!draft)return;
     restoringOrderDraft=true;
     try {
+        orderEntryDraftId = draft.draftId || orderEntryDraftId;
         requestedOrderOwnerUid = draft.ownerUid || '';
         window._orderModalSourceLink = draft.sourceLink || null;
         window._orderModalReturnReorder = draft.returnReorderSource || null;
         window._orderModalQuoteContext = draft.quoteContext || null;
         window._orderModalForecastContext = draft.forecastContext || null;
+        setOrderEntryCompany(draft.quoteContext?.company || draft.company, !!draft.quoteContext);
         populateOrderOwnerSelect();
         document.getElementById('orderDateInput').value=currentOrderCreationDate();
         document.getElementById('orderCustomer').value=draft.customerName||'';
@@ -148,19 +194,26 @@ function restoreSavedOrderDraft(){
         newOrderDraftItems=Array.isArray(draft.items)?draft.items.map(normalizeNewOrderItem):[];
         renderNewOrderDraftItems();
         checkNewOrderDraftProducts();
-        const title=document.getElementById('orderModalTitle');if(title)title.innerText='新增訂單（續傳未完成）';
+        confirmSalesFormCustomer('order', {preserve:true});
+        const title=document.getElementById('orderModalTitle');if(title)title.innerText=resumedOrderOperation?'恢復未完成訂單':'新增訂單';
     } finally { restoringOrderDraft=false; }
 }
 
-function updateOrderDraftRecoveryBanner(source = null) {
+function updateOrderDraftRecoveryBanner() {
     const banner = document.getElementById('orderDraftRecoveryBanner');
     const message = document.getElementById('orderDraftRecoveryMessage');
     if (!banner) return;
     const pendingId = localStorage.getItem(pendingOrderCreateKey());
     const draft = pendingId ? readOrderDraft() : null;
-    const shouldShow = !source && !!pendingId && !!draft;
+    const shouldShow = !!pendingId;
     banner.style.display = shouldShow ? '' : 'none';
     if (!shouldShow || !message) return;
+    const resume = document.getElementById('resumeOrderDraftBtn');
+    if (resume) resume.disabled = !draft;
+    if (!draft) {
+        message.textContent = '有一筆建單結果待確認。請以原操作身分確認訂單清單，或查核後放棄重試。';
+        return;
+    }
     const savedAt = draft.savedAt ? new Date(draft.savedAt) : null;
     const timeText = savedAt && !Number.isNaN(savedAt.getTime())
         ? savedAt.toLocaleString('zh-TW', { hour12:false })
@@ -171,13 +224,20 @@ function updateOrderDraftRecoveryBanner(source = null) {
 }
 
 window.restoreSavedOrderDraftFromBanner = function() {
+    const pending = localStorage.getItem(pendingOrderCreateKey());
+    if (!pending || !readOrderDraft()) return;
+    resumedOrderOperation = pending;
+    orderDraftAwaitingChoice = false;
+    setOrderDraftChoice(null);
     populateOrderBrandDropdown();
     populateOrderOwnerSelect();
     restoreSavedOrderDraft();
     const banner = document.getElementById('orderDraftRecoveryBanner');
     if (banner) banner.style.display = 'none';
     const draft = readOrderDraft();
+    const opening = orderModalOpenGeneration;
     loadWarehouseMaster().then(() => {
+        if (opening !== orderModalOpenGeneration) return;
         populateOrderWarehouseOptions(draft?.warehouseId || '');
         refreshOrderWarehouseStock();
     }).catch(err => console.warn('恢復訂單草稿時讀取倉庫失敗：', err));
@@ -186,23 +246,29 @@ window.restoreSavedOrderDraftFromBanner = function() {
 window.discardSavedOrderDraftFromBanner = async function() {
     const button = document.getElementById('discardOrderDraftBtn');
     const pendingId = localStorage.getItem(pendingOrderCreateKey());
+    const scope = salesFormScope(), opening = orderModalOpenGeneration;
     if (button) {
         button.disabled = true;
         button.textContent = '確認中…';
     }
     try {
         if (pendingId) {
+            const stored = JSON.parse(localStorage.getItem(orderDraftStorageKey()) || 'null');
+            if (stored?.actorRole && stored.actorRole !== currentUserRole) throw Error('請切換回原操作角色。');
             const snapshot = await firestoreReadWithTimeout(
                 db.collection('orders').doc(pendingId).get(),
                 '確認未完成訂單'
             );
+            if (scope !== salesFormScope() || opening !== orderModalOpenGeneration || pendingId !== localStorage.getItem(pendingOrderCreateKey())) return;
             if (snapshot.exists) {
                 alert('這筆訂單已經存在雲端，為避免重複下單，系統不會直接清除續傳資料。請先回訂單列表確認該筆訂單。');
                 return;
             }
         }
         clearSavedOrderDraft({ clearPending:true });
+        resumedOrderOperation = '';
         updateOrderDraftRecoveryBanner();
+        setOrderDraftChoice(readOrderDraft(false));
         showActionFeedback('未完成訂單重試資料已清除。');
     } catch (err) {
         alert('目前無法確認未完成訂單狀態，為避免資料重複，暫不清除：' + (err?.message || err));
@@ -230,7 +296,7 @@ function normalizeNewOrderItem(item = {}) {
         brand,brandId:match?.brandId||item.brandId||brandIdForName(brand),qty,orderedQty:qty,unitPrice,totalPrice:qty*unitPrice,
         productId,productLine:match?.productLine||item.productLine||'',productType,serviceKind,
         productMasterMatched:!!productId && (!!match || item.productMasterMatched === true),
-        supplier:item.supplier||match?.supplier||'',spec:match?.spec||item.spec||'',
+        supplier:item.supplier||match?.supplier||'',spec:item.spec ?? match?.spec ?? '',
         procurementType:item.procurementType||'PURCHASING_PO', fulfillmentType:item.fulfillmentType||'WAREHOUSE',
         warehouseId:(item.fulfillmentType||'WAREHOUSE')==='WAREHOUSE' && String(productType).trim().toUpperCase()!=='SERVICE' ? String(item.warehouseId||'') : ''
     };
@@ -239,6 +305,9 @@ function normalizeNewOrderItem(item = {}) {
 function currentOrderModalItem() {
     const codeInput=document.getElementById('orderItemCode');
     const item={supplier:document.getElementById('orderSelfSupplier')?.value.trim()||'',itemCode:codeInput.value,itemName:document.getElementById('orderItemName').value,itemNameEn:document.getElementById('orderItemNameEn')?.value||'',productLine:codeInput.dataset.productLine||document.getElementById('orderProductLine')?.value||'',productType:codeInput.dataset.productType||'',serviceKind:codeInput.dataset.serviceKind||'',productMasterMatched:codeInput.dataset.productMasterMatched==='1',productCheckStatus:codeInput.dataset.productCheckStatus||'',spec:document.getElementById('orderSpec')?.value||'',brand:getBrandFieldValue('orderBrand','orderBrandOther'),qty:document.getElementById('orderQty').value,unitPrice:document.getElementById('orderUnitPrice').value,procurementType:document.getElementById('orderProcurementType')?.value||'PURCHASING_PO',fulfillmentType:document.getElementById('orderFulfillmentType')?.value||'WAREHOUSE',warehouseId:document.getElementById('orderWarehouse')?.value||'',productId:window._orderModalProductId||''};
+    item.unit=document.getElementById('orderUnit')?.value||'';
+    item.origin=document.getElementById('orderOrigin')?.value||'';
+    item.hospitalItemCode=document.getElementById('orderHospitalItemCode')?.value||'';
     item.selfOrderConfirmed=document.getElementById('orderSelfOrderConfirmed')?.value==='confirmed';
     item.deliveryPlan=window.orderShippingInstructions?.()||{};
     item.deliveryCustomerName=document.getElementById('orderCustomer')?.value.trim()||'';
@@ -314,7 +383,7 @@ window.editNewOrderDraftItem=function(index){
     renderNewOrderDraftItems();
     checkNewOrderDraftProducts();
 };
-window.removeNewOrderDraftItem=function(index){newOrderDraftItems.splice(index,1);renderNewOrderDraftItems();};
+window.removeNewOrderDraftItem=function(index){newOrderDraftItems.splice(index,1);renderNewOrderDraftItems();saveOrderDraft();};
 window.addCurrentOrderItemToDraft=function(){
     const item=currentOrderModalItem();
     const validation=globalThis.YushinOrderEntry.validateItem(item);
@@ -325,7 +394,7 @@ window.addCurrentOrderItemToDraft=function(){
     const duplicateIndex=newOrderDraftItems.findIndex(existing=>globalThis.YushinOrderEntry.sameDraftItem(existing,item));
     if(duplicateIndex>=0){newOrderDraftItems[duplicateIndex]={...newOrderDraftItems[duplicateIndex],qty:Number(newOrderDraftItems[duplicateIndex].qty||0)+Number(item.qty||0)};newOrderDraftItems[duplicateIndex].totalPrice=Number(newOrderDraftItems[duplicateIndex].qty||0)*Number(newOrderDraftItems[duplicateIndex].unitPrice||0);}
     else {if(newOrderDraftItems.length>=MAX_ORDER_ITEMS){alert('每張訂單最多 15 個品項，請另建訂單。');return;}newOrderDraftItems.push(item);}renderNewOrderDraftItems();
-    ['orderItemCode','orderItemName','orderItemNameEn','orderProductLine','orderSpec'].forEach(id=>{const el=document.getElementById(id);if(el)el.value='';});
+    ['orderItemCode','orderItemName','orderItemNameEn','orderProductLine','orderSpec','orderOrigin','orderHospitalItemCode','orderUnit'].forEach(id=>{const el=document.getElementById(id);if(el)el.value='';});
     const nextCodeInput=document.getElementById('orderItemCode');
     if(nextCodeInput.dataset.autofillBrand){document.getElementById('orderBrand').value='';onOrderBrandSelectChange();}
     const nextSelfStatus=document.getElementById('orderSelfOrderConfirmed');if(nextSelfStatus)nextSelfStatus.value=window.defaultOrderEntrySelfOrderStatus?.()||'pending';
@@ -335,11 +404,37 @@ window.addCurrentOrderItemToDraft=function(){
     clearQuickProductButton(nextCodeInput);clearProductMatchChoices(nextCodeInput);
     renderNewOrderDraftItems();
     document.getElementById('orderQty').value=1;document.getElementById('orderUnitPrice').value='';document.getElementById('orderTotalPrice').value=0;window._orderModalProductId='';
+    window.clearSalesFormPrices?.(document.getElementById('orderUnitPrice'));
+    window.saveUnsentOrderDraft?.();
+};
+
+function setOrderDraftChoice(draft) {
+    orderDraftAwaitingChoice = !!draft;
+    const banner = document.getElementById('orderUnsentDraftChoice');
+    if (!banner) return;
+    banner.hidden = !draft;
+    if (draft) document.getElementById('orderUnsentDraftMessage').textContent = salesFormDraftMessage(draft);
+}
+
+window.chooseOrderDraft = function(resume) {
+    const draft = readOrderDraft(false);
+    if (localStorage.getItem(pendingOrderCreateKey())) return;
+    setOrderDraftChoice(null);
+    if (resume && draft) {
+        populateOrderBrandDropdown();
+        restoreSavedOrderDraft(draft);
+    } else salesFormWrite('order-draft', null);
 };
 
 window.openOrderModal = function(source = null) {
     window._orderModalReturnReorder = null;
     window._orderModalForecastContext = null;
+    window._orderModalQuoteContext = null;
+    resumedOrderOperation = '';
+    salesFormCustomerConfirmed.order = '';
+    salesFormCustomerRequests.order++;
+    orderEntryDraftId = crypto.randomUUID();
+    setOrderDraftChoice(null);
     const overlay = document.getElementById('orderModalOverlay');
     if (!overlay) return;
     const openingGeneration = ++orderModalOpenGeneration;
@@ -362,7 +457,7 @@ window.openOrderModal = function(source = null) {
     const title = document.getElementById('orderModalTitle');
     if (title) title.innerText = source?.sourceType === DOCUMENT_TYPES.FORECAST ? 'Forecast 轉訂單' : '新增訂單';
     document.getElementById('orderDateInput').value = currentOrderCreationDate();
-    ['orderCustomer', 'orderBrand', 'orderBrandOther', 'orderItemCode', 'orderItemName', 'orderItemNameEn', 'orderProductLine', 'orderSpec', 'orderInvoiceTitle'].forEach(id => {
+    ['orderCustomer', 'orderBrand', 'orderBrandOther', 'orderItemCode', 'orderItemName', 'orderItemNameEn', 'orderProductLine', 'orderSpec', 'orderInvoiceTitle', 'orderOrigin', 'orderHospitalItemCode', 'orderUnit'].forEach(id => {
         const field = document.getElementById(id);
         if (field) field.value = '';
     });
@@ -390,6 +485,10 @@ window.openOrderModal = function(source = null) {
         ? { sourceType: source.sourceType, sourceId: source.sourceId }
         : null;
     window._orderModalProductId = source?.productId || '';
+    setOrderEntryCompany(source?.company || salesFormCompany());
+    document.getElementById('invoiceTitleChoices')?.replaceChildren();
+    updateOrderDraftRecoveryBanner();
+    if (!source && !localStorage.getItem(pendingOrderCreateKey())) setOrderDraftChoice(readOrderDraft(false));
 
     if (source) {
         document.getElementById('orderCustomer').value = source.customerName || '';
@@ -399,7 +498,10 @@ window.openOrderModal = function(source = null) {
         codeInput.dataset.productType = source.productType || '';
         codeInput.dataset.serviceKind = source.serviceKind || '';
         codeInput.dataset.matchedProductCode=normalizeItemCodeLoose(source.itemCode||'');
-        if (source.productId) codeInput.dataset.autofillBrand=normalizeBrandLookupKey(resolveBrandName(source.brand||''));
+        for (const [id,key] of [['orderUnit','unit'],['orderOrigin','origin'],['orderHospitalItemCode','hospitalItemCode']]) {
+            const field = document.getElementById(id);
+            if (field) field.value = source[key] || '';
+        }
         codeInput.dataset.preserveOrderPriceCode=normalizeItemCodeLoose(source.itemCode||'');
         codeInput.dataset.productCheckStatus='checking';
         codeInput.dataset.productMasterMatched = (source.productMasterMatched === true || !!source.productId) ? '1' : '0';
@@ -439,7 +541,6 @@ window.openOrderModal = function(source = null) {
             onOrderBrandSelectChange();
         }
         populateOrderCustomerSuggestions();
-        updateOrderDraftRecoveryBanner(source);
         if(source?.itemCode && document.getElementById('orderItemCode').value===source.itemCode) onOrderItemCodeChange(document.getElementById('orderItemCode'));
         checkNewOrderDraftProducts();
 
@@ -475,33 +576,22 @@ window.queueCustomerMasterSuggestions = function(value) {
     customerMasterSuggestionTimer = scheduleListSearch(customerMasterSuggestionTimer, () => searchCustomerMasterSuggestions(raw));
 };
 
+function readCustomerSuggestions(keyword) {
+    const prefix = customerIdForName(keyword);
+    return salesFormQuery(['customer-prefix', prefix], async () => {
+        const snapshot = await firestoreReadWithTimeout(db.collection('customers')
+            .orderBy(firebase.firestore.FieldPath.documentId())
+            .startAt(prefix).endAt(prefix + '\uf8ff').limit(20).get(), '客戶主檔建議');
+        return snapshot.docs.map(doc => doc.data()).filter(item => item.active !== false && item.name).map(item => item.name);
+    });
+}
+
 async function searchCustomerMasterSuggestions(raw) {
-    const keyword = String(raw || '').trim();
-    if (keyword.length < 2) return;
+    const generation = sessionDataGeneration;
     try {
-        // Customer Master 的 document id 由標準化客戶名稱產生，因此可用 documentId 前綴查詢，
-        // 不需要為了自動完成載入整個 customers collection。
-        const prefix = customerIdForName(keyword);
-        const snapshot = await firestoreReadWithTimeout(
-            db.collection('customers')
-                .orderBy(firebase.firestore.FieldPath.documentId())
-                .startAt(prefix)
-                .endAt(prefix + '\uf8ff')
-                .limit(20)
-                .get(),
-            '客戶主檔建議'
-        );
-        // 使用者可能在等待期間繼續輸入；舊查詢結果不可覆蓋新的關鍵字。
-        const currentValues = [
-            document.getElementById('orderCustomer')?.value,
-            document.getElementById('eqCustomer')?.value
-        ].map(value => String(value || '').trim());
-        if (!currentValues.includes(keyword)) return;
-        customerMasterSuggestionResults = snapshot.docs
-            .map(doc => ({ id: doc.id, ...doc.data() }))
-            .filter(item => item.active !== false && item.name)
-            .map(item => item.name)
-            .slice(0, 20);
+        const names = await readCustomerSuggestions(raw);
+        if (generation !== sessionDataGeneration || document.getElementById('eqCustomer')?.value.trim() !== raw) return;
+        customerMasterSuggestionResults = names;
         populateOrderCustomerSuggestions();
     } catch (err) {
         console.warn('客戶主檔建議查詢失敗：', err);
@@ -514,14 +604,7 @@ function populateOrderCustomerSuggestions() {
     const customersByKey = new Map();
     // 空白欄位只提供少量近期候選；完整客戶資料由輸入 2 個字後查 Customer Master。
     // 這樣歷史訂單／估價／儀器增加後，開啟表單不會為了 datalist 掃完整快取與整份 DOM。
-    const names = [
-        ...getRecentCustomerNames(),
-        ...customerMasterSuggestionResults,
-        ...ordersCache.slice(0, 20).map(order => order.customerName),
-        ...equipmentList.slice(0, 20).map(equipment => equipment.customerName),
-        ...myQuotesCache.slice(0, 20).map(quote => quote.clientName),
-        ...myQuotesCache.slice(0, 20).map(quote => quote.ordererName)
-    ];
+    const names = [...getRecentCustomerNames(), ...customerMasterSuggestionResults];
     names.forEach(value => {
         const name = String(value || '').trim();
         if (!name) return;
@@ -536,27 +619,16 @@ function populateOrderCustomerSuggestions() {
         });
 }
 
-const RECENT_CUSTOMERS_STORAGE_KEY = 'recent_customer_names_v1';
-
-function customerNameKey(value) {
-    return String(value || '').trim().normalize('NFKC').replace(/\s+/g, ' ').toLocaleLowerCase();
-}
-
 function getRecentCustomerNames() {
-    try {
-        const saved = JSON.parse(localStorage.getItem(RECENT_CUSTOMERS_STORAGE_KEY) || '[]');
-        return Array.isArray(saved) ? saved.map(value => String(value || '').trim()).filter(Boolean).slice(0, 20) : [];
-    } catch (_) {
-        return [];
-    }
+    return salesFormRead('customers', [], true).slice(0, 20);
 }
 
 function rememberRecentCustomerName(value) {
     const name = String(value || '').trim();
     if (!name) return;
-    const key = customerNameKey(name);
-    const recent = getRecentCustomerNames().filter(item => customerNameKey(item) !== key);
-    localStorage.setItem(RECENT_CUSTOMERS_STORAGE_KEY, JSON.stringify([name, ...recent].slice(0, 20)));
+    const key = normalizeCustomerKey(name);
+    const recent = getRecentCustomerNames().filter(item => normalizeCustomerKey(item) !== key);
+    salesFormWrite('customers', [name, ...recent].slice(0, 20), true);
     populateOrderCustomerSuggestions();
 }
 
@@ -567,7 +639,7 @@ window.reorderAfterReturn = function(orderId) {
         alert('請先由倉庫確認退貨實收，再從原訂單重新下單。');return;
     }
     window.closeDeliveryModal?.();
-    openOrderModal();
+    openOrderModal({company: source.company});
     window._orderModalReturnReorder={orderId};
     document.getElementById('orderModalTitle').innerText='退貨後重新下單';
     document.getElementById('orderCustomer').value=source.customerName||'';
@@ -584,7 +656,7 @@ window.copyOrderAsNew = function(orderId) {
         alert('找不到要複製的訂單，請重新整理後再試。');
         return;
     }
-    openOrderModal();
+    openOrderModal({company: source.company});
     if (['admin','purchaser'].includes(currentUserRole)) {
         requestedOrderOwnerUid = source.ownerUid || '';
         populateOrderOwnerSelect();
@@ -610,6 +682,7 @@ window.copyOrderAsNew = function(orderId) {
 };
 
 window.closeOrderModal = function(options = {}) {
+    saveOrderDraft();
     orderModalOpenGeneration++;
     document.getElementById('orderModalOverlay').classList.remove('active');
     if (!options.preserveSource) {
@@ -647,6 +720,20 @@ function showActionFeedback(message, type = 'success') {
 
 window.saveNewOrder = function() {
     if (newOrderSaveInProgress || document.getElementById('saveNewOrderBtn')?.disabled) return;
+    if (typeof orderDraftAwaitingChoice !== 'undefined' && orderDraftAwaitingChoice) {
+        document.querySelector('#orderUnsentDraftChoice button')?.focus();
+        return;
+    }
+    if (window.orderEntryDraftAlreadyCommitted?.()) {
+        alert('這張草稿已在另一個分頁建立訂單，請到訂單清單確認。');
+        return;
+    }
+    const pendingId = window.pendingSalesFormOperation?.();
+    if (pendingId && pendingId !== resumedOrderOperation) {
+        alert('請先確認上一筆建單結果，再建立新訂單。');
+        document.querySelector('#orderDraftRecoveryBanner button')?.focus();
+        return;
+    }
     const fulfillmentType=document.getElementById('orderFulfillmentType')?.value||'WAREHOUSE';
     const warehouseId=fulfillmentType==='DIRECT_SHIP'?'':document.getElementById('orderWarehouse')?.value||'';
     const sharedPlan=window.orderShippingInstructions?.()||{};
@@ -713,7 +800,7 @@ window.saveNewOrder = function() {
         orderDate: currentOrderCreationDate(),
         createdAt: new Date().toISOString(),
         ...commercialCreatorFields(),
-        company: window._orderModalQuoteContext?.company || '',
+        company: window._orderModalQuoteContext?.company || orderEntryCompany(),
         customerName: document.getElementById('orderCustomer').value.trim(),
         remarks:document.getElementById('orderRemarks')?.value.trim()||'',
         customerId: customerIdForName(document.getElementById('orderCustomer').value.trim()),
@@ -773,7 +860,7 @@ window.saveNewOrder = function() {
     if (priceMatch) {
         data.productId = priceMatch.productId || stableProductId(priceMatch);
         data.supplier = priceMatch.supplier || '';
-        data.spec = priceMatch.spec || '';
+        data.spec = firstItem.spec || priceMatch.spec || '';
     }
     ensureOrderItemCompatibility(data);
     data.searchTokens = buildFullHistorySearchTokens('order', data);
@@ -790,7 +877,7 @@ window.saveNewOrder = function() {
     const savingUid=currentUser?.uid;
     const savedDraftKey=orderDraftStorageKey();
     const savedPendingKey=pendingOrderCreateKey();
-    saveOrderDraft();
+    try { saveOrderDraft({pending:true}); } catch (err) { alert('無法保存建單重試資料，請確認瀏覽器儲存空間。'); return; }
     newOrderSaveInProgress = true;
     if (saveButton) { saveButton.disabled = true; saveButton.innerText = '建立中…'; }
     let createdOrderId = '';
@@ -804,14 +891,19 @@ window.saveNewOrder = function() {
         // 正式文件確認寫入後鎖住本次送出；庫存與來源文件同步使用獨立快照。
         pendingOrderReservationIds.add(docRef.id);
         if(currentUser?.uid===savingUid){
-            rememberRecentCustomerName(data.customerName);
+            if (window.recordSalesFormSuccess) window.recordSalesFormSuccess(data.customerName, data.items || [data]);
+            else rememberRecentCustomerName(data.customerName);
             const savedOrder = { id:docRef.id, ...data };
             ordersCache = [savedOrder, ...ordersCache.filter(order=>order.id!==docRef.id)]
                 .sort((a,b)=>(b.orderDate||'').localeCompare(a.orderDate||''));
             writeAppDataCache('orders',ordersCache);
             renderOrdersList();
-            if(localStorage.getItem(savedPendingKey)===docRef.id)localStorage.removeItem(savedPendingKey);
+            if(localStorage.getItem(savedPendingKey)===docRef.id){
+                localStorage.removeItem(savedPendingKey);
+                window.clearCommittedOrderDraft?.(savedDraftKey);
+            }
             if(savingGeneration===orderModalOpenGeneration){
+                window.markOrderFormFinished?.(savingGeneration);
                 localStorage.removeItem(savedDraftKey);
                 const status = document.getElementById('newOrderSaveStatus');
                 if (status) status.textContent = '訂單資料已儲存。';
@@ -833,7 +925,6 @@ window.saveNewOrder = function() {
             throw new Error(`訂單已建立，但庫存預留未完成：${reservationErr?.message||reservationErr}。請從訂單清單重試同步，勿重複建立。`);
         }
         data.inventoryProductKey = inventoryProductKey(data);
-        rememberRecentCustomerName(data.customerName);
         const quoteSyncError=await syncNewOrderSourceDocuments(docRef.id,data,savingUid);
         pendingOrderReservationIds.delete(docRef.id);
         if(currentUser?.uid!==savingUid)return;

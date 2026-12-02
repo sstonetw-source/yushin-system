@@ -217,7 +217,7 @@ test('return reorder opens a clean order draft with the customer reference and n
  const fields=new Map();const element=id=>{if(!fields.has(id))fields.set(id,{});return fields.get(id);};let opens=0,saves=0;
  const c=vm.createContext({window:{},ordersCache:[{id:'OLD',orderNo:'NO-1',customerName:'客戶',transactionType:'直',invoiceTitle:'抬頭',
   productId:'WRONG',unitPrice:888,returnRecords:[{qty:1,settlement:'CLOSE'}]}],canManageOrderLifecycleCapability:()=>true,canEditPage:()=>true,
-  savedReturnRecords:o=>o.returnRecords,openOrderModal:(...args)=>{assert.deepEqual(args,[]);opens++;},
+  savedReturnRecords:o=>o.returnRecords,openOrderModal:(...args)=>{assert.equal(args[0]?.company,undefined);opens++;},
   document:{getElementById:element},saveOrderDraft:()=>saves++,alert:()=>assert.fail('unexpected alert')});
  vm.runInContext(feature.slice(feature.indexOf('window.reorderAfterReturn'),feature.indexOf('window.copyOrderAsNew')),c);
  c.window.reorderAfterReturn('OLD');assert.equal(opens,1);assert.equal(saves,1);assert.equal(element('orderCustomer').value,'客戶');

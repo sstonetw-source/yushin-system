@@ -3,8 +3,9 @@ window.startNextQuote = async function() {
     ++quoteNoGeneration;
     setQuoteEditingContext('');
     setQuoteOutputStatus('');
+    localStorage.removeItem(quoteDraftStorageKey());
+    showQuoteDraftChoice(null);
     await resetQuoteFormForNextOne();
-    saveQuoteDraft();
 };
 
 async function resetQuoteFormForNextOne() {
@@ -14,7 +15,9 @@ async function resetQuoteFormForNextOne() {
     document.getElementById('clientName').value = '';
     document.getElementById('ordererName').value = '';
     document.getElementById('discountRateInput').value = 0;
-    document.getElementById('validDays').value = 90;
+    document.getElementById('validDays').value = salesFormValidDays();
+    activeQuoteOptionalFields = new Set();
+    clearSalesFormCustomer('quote');
     document.getElementById('quoteRemarks').value = '';
 
     document.getElementById('quoteItems').innerHTML = '';
