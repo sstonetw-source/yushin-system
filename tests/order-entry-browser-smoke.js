@@ -31,7 +31,7 @@ const save=slice('window.saveNewOrder = function()','    items.forEach(item=>{de
  const errors=[];
  const fontPath=process.env.ORDER_ENTRY_FONT;const fontStyle=fontPath?`@font-face{font-family:EntryTC;src:url(data:font/otf;base64,${fs.readFileSync(fontPath).toString('base64')})}body,input,select,button,textarea{font-family:EntryTC,sans-serif!important}`:'';
  try{
-  for(const width of [1280,390]){
+  for(const width of [1280,390,820]){
    const page=await browser.newPage({viewport:{width,height:1000}});page.on('pageerror',e=>errors.push(e.message));
    await page.setContent('<html lang="zh-Hant"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><body><div id="appContainer">'+modal+'</div></body></html>');
    await page.addStyleTag({content:fs.readFileSync('styles.css','utf8')+fontStyle});

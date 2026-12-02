@@ -19,7 +19,7 @@
     <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-functions-compat.js"></script>
     <script defer src="https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js"></script>
     <script defer src="https://cdn.jsdelivr.net/npm/jspdf@2.5.2/dist/jspdf.umd.min.js"></script>
-    <link rel="stylesheet" href="styles.css?v=20261117-2">
+    <link rel="stylesheet" href="styles.css?v=20261202-1">
     <script src="modules/home-screen-install.js?v=20261108-1"></script>
 </head>
 <body>
@@ -625,6 +625,11 @@
             <div class="sub-tab" role="button" tabindex="0" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();this.click();}" id="sub-morningstar" onclick="switchCompany('morningstar', this)">辰星 (MS)</div>
             <div class="sub-tab" role="button" tabindex="0" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();this.click();}" id="sub-MULTI-LIFE" onclick="switchCompany('MULTI-LIFE', this)">鼎新 (DS)</div>
         </div>
+        <div id="quoteDraftChoice" class="sales-form-draft no-print" hidden>
+            <span id="quoteDraftMessage" role="status"></span>
+            <button type="button" onclick="chooseQuoteDraft(true)">繼續編輯</button>
+            <button type="button" class="btn-secondary" onclick="chooseQuoteDraft(false)">建立新單</button>
+        </div>
         <div id="quoteEditingBanner" class="quote-editing-banner no-print" style="display:none;">
             <div><span>正在編輯：</span><strong id="quoteEditingNumber"></strong></div>
             <button type="button" id="saveLoadedQuoteAsNewBtn" class="btn-secondary" style="display:none;" onclick="saveLoadedQuoteAsNew()">另存為新單號</button>
@@ -643,8 +648,8 @@
                 </div>
             </div>
             <div class="meta-section">
-                <div class="meta-row"><label>抬頭：</label><input type="text" id="clientName" list="clientList" onchange="applyCurrentQuoteCustomerPreferences()"></div>
-                <div class="meta-row no-print"><label>客戶名稱：</label><input type="text" id="ordererName" placeholder="訂購人姓名（僅供內部管理，不會印在估價單上）" onchange="applyCurrentQuoteCustomerPreferences()"></div>
+                <div class="meta-row"><label>抬頭：</label><input type="text" id="clientName" autocomplete="off"><div class="no-print sales-form-customer-default"><div id="quoteTitleChoices"></div><button type="button" class="btn-small btn-secondary" onclick="saveSalesFormCustomerDefault(this,'quote')">設為預設估價抬頭</button></div></div>
+                <div class="meta-row no-print"><label>客戶名稱：</label><input type="text" id="ordererName" autocomplete="off" placeholder="搜尋客戶名稱（僅供內部管理）" onchange="applyCurrentQuoteCustomerPreferences()"></div>
                 <div class="meta-row-three">
                     <div><label>負責業務：</label><select id="salesName" onchange="onSalesChange()"><option value="">請選擇負責業務</option></select><span id="salesPhone" style="margin-left:6px;font-size:11px;color:#333;"></span></div>
                     <div><label>估價日期：</label><input type="text" id="quoteDate"></div>
@@ -1088,20 +1093,25 @@
             <div id="orderDraftRecoveryBanner" class="inventory-summary-note" style="display:none;margin:0 0 12px;padding:10px 12px;border:1px solid #d5e1ec;border-radius:8px;background:#f4f8fc;">
                 <div id="orderDraftRecoveryMessage" style="line-height:1.5;"></div>
                 <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">
-                    <button type="button" onclick="restoreSavedOrderDraftFromBanner()" class="btn-secondary">恢復未完成訂單</button>
+                    <button type="button" id="resumeOrderDraftBtn" onclick="restoreSavedOrderDraftFromBanner()" class="btn-secondary">恢復未完成訂單</button>
                     <button type="button" id="discardOrderDraftBtn" class="btn-secondary" onclick="discardSavedOrderDraftFromBanner()">放棄這次重試</button>
                 </div>
+            </div>
+            <div id="orderUnsentDraftChoice" class="sales-form-draft" hidden>
+                <span id="orderUnsentDraftMessage" role="status"></span>
+                <button type="button" onclick="chooseOrderDraft(true)">繼續編輯</button>
+                <button type="button" class="btn-secondary" onclick="chooseOrderDraft(false)">建立新單</button>
             </div>
             <section class="order-entry-section">
                 <h4>客戶</h4>
                 <div class="form-grid">
                     <div id="orderOwnerWrap" style="display:none"><label for="orderOwnerUid">負責業務</label><select id="orderOwnerUid" onchange="orderDeliveryOwnerChanged()"><option value="">請選擇負責業務</option></select></div>
-                    <div class="order-entry-wide"><label for="orderCustomer">客戶名稱</label><input type="text" id="orderCustomer" list="orderCustomerSuggestions" autocomplete="off" required oninput="queueCustomerMasterSuggestions(this.value); orderDeliveryCustomerTyping()" onchange="loadOrderCustomerAddresses()"><datalist id="orderCustomerSuggestions"></datalist></div>
+                    <div class="order-entry-wide"><label for="orderCustomer">客戶名稱</label><input type="text" id="orderCustomer" autocomplete="off" required onchange="window.confirmSalesFormCustomer ? confirmSalesFormCustomer('order') : loadOrderCustomerAddresses()"></div>
                 </div>
             </section>
             <section class="order-entry-section">
                 <h4>商品</h4><div class="form-grid">
-                    <div class="order-entry-wide"><label for="orderItemCode">貨號</label><input type="text" id="orderItemCode" list="priceModelList" oninput="onOrderItemCodeInput(this)" onchange="onOrderItemCodeChange(this)"><div id="orderEntryProductSummary" class="order-entry-summary" aria-live="polite"></div><div id="orderProductCheckStatus" role="status" class="order-product-check-status"></div><div id="orderWarehouseStockHint" class="product-stock-hint no-print" role="status" aria-live="polite" hidden></div></div>
+                    <div class="order-entry-wide"><label for="orderItemCode">貨號</label><input type="text" id="orderItemCode" autocomplete="off" oninput="onOrderItemCodeInput(this)" onchange="onOrderItemCodeChange(this)"><div id="orderEntryProductSummary" class="order-entry-summary" aria-live="polite"></div><div id="orderProductCheckStatus" role="status" class="order-product-check-status"></div><div id="orderWarehouseStockHint" class="product-stock-hint no-print" role="status" aria-live="polite" hidden></div></div>
                     <div class="order-entry-wide"><label for="orderBrand">廠牌</label><select id="orderBrand" aria-label="訂單廠牌" onchange="onOrderBrandSelectChange(true)"><option value="">請選擇廠牌</option></select><input type="text" id="orderBrandOther" placeholder="輸入實際廠牌名稱" autocomplete="off" oninput="onOrderBrandOtherInput()" onchange="onOrderBrandOtherChange()" style="display:none;"></div>
                     <div class="order-entry-number"><label for="orderQty">數量</label><input type="number" id="orderQty" min="0" step="any" value="1" required oninput="calcOrderTotal()"></div>
                     <div class="order-entry-number"><label for="orderUnitPrice">含稅售價</label><input type="number" id="orderUnitPrice" min="0" step="any" required placeholder="可填 0" oninput="calcOrderTotal()"></div>
@@ -1111,6 +1121,9 @@
                     <div><label for="orderItemName">中文品名</label><input type="text" id="orderItemName" oninput="refreshOrderEntrySummary()"></div>
                     <div><label for="orderItemNameEn">英文品名</label><input type="text" id="orderItemNameEn"></div>
                     <div><label for="orderSpec">規格</label><input type="text" id="orderSpec"></div>
+                    <div><label for="orderOrigin">產地</label><input type="text" id="orderOrigin"></div>
+                    <div><label for="orderHospitalItemCode">院內料號</label><input type="text" id="orderHospitalItemCode"></div>
+                    <input type="hidden" id="orderUnit">
                     <input type="hidden" id="orderProductLine" value="">
                 </div></details>
             </section>
@@ -1131,13 +1144,14 @@
                     <label for="orderDeliveryChoice">由誰送客戶（整張訂單共用）</label><select id="orderDeliveryChoice" onchange="onOrderDeliveryChoiceChange()"><option value="BUSINESS">業務送客戶</option><option value="CUSTOMER">倉庫寄客戶</option><option value="DIRECT">原廠直接送客戶</option></select>
                     <input type="hidden" id="orderFulfillmentType" value="WAREHOUSE"><input type="hidden" id="orderWarehouse" value="">
                     <div id="orderEntryDeliverySummary" class="order-entry-summary" aria-live="polite"></div>
-                    <details class="order-entry-details" id="orderRecipientDetails"><summary>收件資訊</summary><div id="orderShippingFields"></div></details>
+                    <details class="order-entry-details" id="orderRecipientDetails"><summary>收件資訊</summary><div id="orderShippingFields"></div><button type="button" class="btn-small btn-secondary" onclick="saveSalesFormCustomerDefault(this,'delivery')">設為客戶預設交付方式</button></details>
                 </div>
             </section>
             <section class="order-entry-section"><h4>其他資訊</h4>
             <details class="order-entry-details" id="orderTradeDetails" open><summary>交易與發票資訊</summary><div class="form-grid">
+                <div><label for="orderCompany">公司</label><select id="orderCompany"><option value="yushin">又鑫 (YS)</option><option value="morningstar">辰星 (MS)</option><option value="MULTI-LIFE">鼎新 (DS)</option></select></div>
                 <div><label for="orderTransactionType">交易方式 <span aria-hidden="true">*</span></label><select id="orderTransactionType" required aria-required="true" onchange="syncOrderInvoiceTitleRequirement()"><option value="">請選擇交易方式</option><option value="直">直（開發票）</option><option value="借">借（不開發票）</option><option value="扣">扣（扣寄款）</option></select></div>
-                <div><label for="orderInvoiceTitle">發票抬頭 <span id="orderInvoiceTitleRequired" aria-hidden="true" hidden>*</span></label><input type="text" id="orderInvoiceTitle" disabled></div>
+                <div><label for="orderInvoiceTitle">發票抬頭 <span id="orderInvoiceTitleRequired" aria-hidden="true" hidden>*</span></label><input type="text" id="orderInvoiceTitle" disabled><div class="sales-form-customer-default"><div id="invoiceTitleChoices"></div><button type="button" class="btn-small btn-secondary" onclick="saveSalesFormCustomerDefault(this,'invoice')">設為預設發票抬頭</button></div></div>
             </div></details>
             <details class="order-entry-details"><summary>備註</summary><div class="form-grid">
                 <input type="hidden" id="orderDateInput">
@@ -1580,6 +1594,7 @@
     </div>
 
     <datalist id="clientList"></datalist>
+    <datalist id="orderCustomerSuggestions"></datalist>
     <datalist id="priceNameCnList"></datalist>
     <datalist id="priceNameEnList"></datalist>
     <datalist id="priceModelList"></datalist>
@@ -1642,15 +1657,15 @@
     <script src="modules/order-entry-core.js?v=20261104-460"></script>
 <script src="modules/service-work-core.js?v=20261023-2"></script>
     <script src="modules/cutover-cache-guard.js?v=20261111-1"></script>
-    <script src="app.js?v=20261123-1"></script>
+    <script src="app.js?v=20261202-1"></script>
     <script src="modules/order-self-order-required.js?v=20261013-1"></script>
     <script src="modules/customer-cancellations.js?v=20261109-2"></script>
     <script src="modules/free-stock-recovery.js?v=20261014-9"></script>
     <script src="modules/inventory-workspace.js?v=20261108-2"></script>
     <script src="modules/warehouse-logistics.js?v=20261109-5"></script>
     <script src="modules/warehouse-parcels.js?v=20261111-1"></script>
-    <script src="modules/delivery-settings.js?v=20261105-addresses"></script>
-    <script src="modules/order-entry-ui.js?v=20261104-459"></script>
+    <script src="modules/delivery-settings.js?v=20261202-1"></script>
+    <script src="modules/order-entry-ui.js?v=20261202-1"></script>
     <script src="modules/quote-decision-analysis.js?v=20261005-5"></script>
 
 

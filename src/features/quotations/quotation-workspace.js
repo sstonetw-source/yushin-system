@@ -61,7 +61,10 @@ function applyCompanyTheme(compKey, el) {
 window.switchCompany = function(compKey, el) {
     setQuoteEditingContext('');
     setQuoteOutputStatus('');
+    if (!Object.hasOwn(companyData, compKey)) return;
     applyCompanyTheme(compKey, el);
+    if (el) salesFormWrite('company', compKey);
+    refreshSalesFormPrices('quote');
     generateQuoteNo();
 };
 
@@ -1537,8 +1540,14 @@ window.onQuoteBrandSelectChange = function(select, userChanged = false) {
         }
     }
     if (userChanged) {
-        delete row.querySelector('.item-model')?.dataset.autofillBrand;
+        const code = row.querySelector('.item-model');
+        delete code?.dataset.autofillBrand;
+        const previouslyMatched = !!row.querySelector('.item-product-id')?.value;
         invalidateQuoteProductIdentityIfBrandChanged(select);
+        if (previouslyMatched && !row.querySelector('.item-product-id')?.value) {
+            clearChangedProductDetails(code, 'quote', true);
+            if (code.value.trim()) onItemModelChange(code);
+        }
     }
     const brand = quoteRowBrandValue(row);
     const brandIdInput = row.querySelector('.item-brand-id');
@@ -1593,6 +1602,7 @@ window.onOrderBrandSelectChange = function(userChanged = false) {
     if (!userChanged) return;
     const codeInput = document.getElementById('orderItemCode');
     delete codeInput?.dataset.autofillBrand;
+    if (window._orderModalProductId) clearChangedProductDetails(codeInput, 'order', true);
     clearOrderProductIdentityKeepBrand(codeInput);
     const selectedBrand = getBrandFieldValue('orderBrand', 'orderBrandOther');
     if (codeInput?.value.trim() && (select.value !== '其他' || selectedBrand)) {
@@ -1601,8 +1611,10 @@ window.onOrderBrandSelectChange = function(userChanged = false) {
 };
 
 window.onOrderBrandOtherInput = function() {
-    delete document.getElementById('orderItemCode')?.dataset.autofillBrand;
-    clearOrderProductIdentityKeepBrand(document.getElementById('orderItemCode'));
+    const code = document.getElementById('orderItemCode');
+    delete code?.dataset.autofillBrand;
+    if (window._orderModalProductId) clearChangedProductDetails(code, 'order', true);
+    clearOrderProductIdentityKeepBrand(code);
 };
 
 window.onOrderBrandOtherChange = function() {
@@ -1649,13 +1661,13 @@ function productLookupBrand(input, brand) {
     return input.dataset.autofillBrand === normalizeBrandLookupKey(brand) ? '' : brand;
 }
 
-function clearChangedProductDetails(input, mode) {
+function clearChangedProductDetails(input, mode, force = false) {
     const previousCode = input.dataset.matchedProductCode || (mode === 'order' ? input.dataset.preserveOrderPriceCode : '');
-    if (!previousCode || previousCode === normalizeItemCodeLoose(input.value)) return;
+    if (!force && (!previousCode || previousCode === normalizeItemCodeLoose(input.value))) return;
     const row = mode === 'quote' ? input.closest('tr') : null;
     const fields = mode === 'quote'
-        ? ['.item-cn', '.item-en', '.item-spec', '.inc-price', '.ex-price', '.item-origin', '.item-lead-time']
-        : ['orderItemName', 'orderItemNameEn', 'orderSpec', 'orderUnitPrice', 'orderCostPrice', 'orderSelfSupplier'];
+        ? ['.item-cn', '.item-en', '.item-spec', '.inc-price', '.ex-price', '.item-origin', '.item-lead-time', '.item-hospital-code', '.item-unit']
+        : ['orderItemName', 'orderItemNameEn', 'orderSpec', 'orderUnitPrice', 'orderCostPrice', 'orderSelfSupplier', 'orderOrigin', 'orderHospitalItemCode', 'orderUnit'];
     fields.forEach(key => {
         const field = row ? row.querySelector(key) : document.getElementById(key);
         if (field) { field.value = ''; delete field.dataset.autofillCost; }
@@ -1669,11 +1681,13 @@ function clearChangedProductDetails(input, mode) {
     delete input.dataset.autofillBrand;
     delete input.dataset.matchedProductCode;
     delete input.dataset.preserveOrderPriceCode;
+    if (mode === 'order') window._orderModalProductId = '';
+    window.clearSalesFormPrices?.(row ? row.querySelector('.inc-price') : document.getElementById('orderUnitPrice'));
     if (row) calculateTotals();
     else { orderCostRequestGeneration++; const confirmed=document.getElementById('orderSelfOrderConfirmed');if(confirmed)confirmed.value=window.defaultOrderEntrySelfOrderStatus?.()||'pending';window.syncOrderEntrySelfStatus?.();calcOrderTotal(); }
 }
 
-async function applyOrderProductMatch(input, match) {
+async function applyOrderProductMatch(input, match, edits = {}) {
     if (!input || !match) return;
     clearQuickProductButton(input);
     clearProductMatchChoices(input);
@@ -1690,11 +1704,15 @@ async function applyOrderProductMatch(input, match) {
         onOrderBrandSelectChange();
     }
     const itemNameInput = document.getElementById('orderItemName');
-    if (itemNameInput) itemNameInput.value = match.nameCn || match.nameEn || '';
-    const itemNameEnInput=document.getElementById('orderItemNameEn');if(itemNameEnInput)itemNameEnInput.value=match.nameEn||'';
-    const specInput=document.getElementById('orderSpec');if(specInput)specInput.value=match.spec||match.specification||'';
+    if (itemNameInput && !edits.orderItemName) itemNameInput.value = match.nameCn || match.nameEn || '';
+    const itemNameEnInput=document.getElementById('orderItemNameEn');if(itemNameEnInput && !edits.orderItemNameEn)itemNameEnInput.value=match.nameEn||'';
+    const specInput=document.getElementById('orderSpec');if(specInput && !edits.orderSpec)specInput.value=match.spec||match.specification||'';
     const priceInput = document.getElementById('orderUnitPrice');
-    if (!preservePrice && priceInput) {
+    for (const [id, value] of [['orderOrigin', match.origin], ['orderUnit', match.unit]]) {
+        const field = document.getElementById(id);
+        if (field && !edits[id]) field.value = value || '';
+    }
+    if (!preservePrice && !edits.orderUnitPrice && priceInput) {
         priceInput.value = match.price ?? '';
         calcOrderTotal();
     }
@@ -1704,9 +1722,12 @@ async function applyOrderProductMatch(input, match) {
     if (hiddenProductLine) hiddenProductLine.value = match.productLine || '';
     input.dataset.productType = match.productType || '';
     renderNewOrderDraftItems();
+    window.showSalesFormPrices?.('order', match, priceInput);
+    window.applySalesFormHospitalCode?.('order', match);
     await Promise.all([applyOrderProductCost(match), refreshOrderWarehouseStock()]);
 }
 
+const orderProductFieldEdits = new WeakMap();
 let orderProductCheckGeneration = 0;
 window.onOrderItemCodeChange = async function(input) {
     clearTimeout(orderItemCodeTimer);
@@ -1716,6 +1737,11 @@ window.onOrderItemCodeChange = async function(input) {
     const lookupBrand = productLookupBrand(input, selectedBrand);
     const generation = ++orderProductCheckGeneration;
     const opening = orderModalOpenGeneration;
+    const previousCheck = orderProductFieldEdits.get(input);
+    const scope = previousCheck?.value === value && previousCheck.opening === opening ? previousCheck.scope
+        : window.captureSalesFormEdits?.(['#orderItemName','#orderItemNameEn','#orderSpec','#orderUnitPrice','#orderOrigin']);
+    if (input.dataset.productCheckStatus === 'matched' && window._orderModalProductId
+        && input.dataset.matchedProductCode === normalizeItemCodeLoose(value)) return;
     clearQuickProductButton(input);
     clearProductMatchChoices(input);
     if (!value) {
@@ -1727,7 +1753,7 @@ window.onOrderItemCodeChange = async function(input) {
     input.dataset.productCheckStatus = 'checking';
     renderNewOrderDraftItems();
     const isCurrent = () => generation === orderProductCheckGeneration && opening === orderModalOpenGeneration
-        && input.value.trim() === value && getBrandFieldValue('orderBrand', 'orderBrandOther') === selectedBrand;
+        && (scope?.current() ?? true) && input.value.trim() === value && getBrandFieldValue('orderBrand', 'orderBrandOther') === selectedBrand;
     try {
         const matches = await findProductsByCode(value, {throwOnError:true});
         if (!isCurrent()) return;
@@ -1742,7 +1768,7 @@ window.onOrderItemCodeChange = async function(input) {
             renderNewOrderDraftItems();
             return;
         }
-        await applyOrderProductMatch(input, match);
+        await applyOrderProductMatch(input, match, scope?.changes());
     } catch (err) {
         if (!isCurrent()) return;
         input.dataset.productCheckStatus = 'error';
@@ -1756,20 +1782,22 @@ window.onOrderItemCodeInput = function(input) {
     orderProductCheckGeneration++;
     clearChangedProductDetails(input, 'order');
     input.dataset.productCheckStatus=input.value.trim()?'checking':'';
-    queueProductCodeSuggestions(input.value);
+    window.clearSalesFormPrices?.(document.getElementById('orderUnitPrice'));
     clearOrderProductMatch(input, { preserveBrand:true });
     clearQuickProductButton(input);
     clearProductMatchChoices(input);
     const value = input.value.trim();
     renderNewOrderDraftItems();
     if (!value) return;
+    orderProductFieldEdits.set(input, {value, opening: orderModalOpenGeneration,
+        scope: window.captureSalesFormEdits?.(['#orderItemName','#orderItemNameEn','#orderSpec','#orderUnitPrice','#orderOrigin'])});
     orderItemCodeTimer = setTimeout(() => onOrderItemCodeChange(input), 180);
 };
 
 // 客戶名稱自動完成：僅抓「最近 10 筆」估價單取樣，避免隨估價單累積而讀取量無上限增長
 window.saveToStorage = function() {
     const validDays = document.getElementById('validDays').value;
-    localStorage.setItem('quote_valid_days', validDays);
+    if (validDays !== '' && Number(validDays) >= 0 && Number.isInteger(Number(validDays))) salesFormWrite('valid-days', validDays, true);
 };
 
 
@@ -1821,7 +1849,7 @@ function quotePreferenceCustomerName() {
 }
 
 window.applyCurrentQuoteCustomerPreferences = function() {
-    return applyCustomerQuotePreferences(quotePreferenceCustomerName());
+    return confirmSalesFormCustomer('quote');
 };
 
 window.applyCustomerQuotePreferences = async function(customerName) {
@@ -1829,14 +1857,11 @@ window.applyCustomerQuotePreferences = async function(customerName) {
     activeQuoteOptionalFields = new Set();
     const customerId = customerIdForName(name);
     if (!customerId || !currentUser) return;
+    const generation = sessionDataGeneration;
     try {
-        const snapshot = await firestoreReadWithTimeout(
-            db.collection('customers').doc(customerId).get(),
-            '客戶估價偏好'
-        );
-        const fields = snapshot.exists && Array.isArray(snapshot.data()?.quoteOptionalFields)
-            ? snapshot.data().quoteOptionalFields
-            : [];
+        const data = await readSalesFormCustomer(customerId);
+        if (generation !== sessionDataGeneration || customerId !== customerIdForName(quotePreferenceCustomerName())) return;
+        const fields = Array.isArray(data.quoteOptionalFields) ? data.quoteOptionalFields : [];
         // 估價單目前只保留仍可編輯的「更多資訊」欄位；舊偏好不再讓已移除欄位自動展開。
         const supportedFields = new Set(['origin','leadTime','hospitalItemCode']);
         activeQuoteOptionalFields = new Set(fields.filter(field => supportedFields.has(field)));
@@ -1880,16 +1905,16 @@ window.addQuoteRow = function(itemData = {}) {
             <div class="item-input-group">
                 <div class="field-row">
                     <label>貨號：</label>
-                    <input type="text" class="item-model" list="priceModelList" value="${itemData.model || ''}" oninput="onItemModelInput(this)" onchange="onItemModelChange(this)">
+                    <input type="text" class="item-model" autocomplete="off" value="${escapeAttr(itemData.model || '')}" oninput="onItemModelInput(this)" onchange="onItemModelChange(this)">
                 </div>
                 <div class="product-stock-hint quote-warehouse-stock-hint no-print" role="status" aria-live="polite" hidden></div>
                 <div class="field-row">
                     <label>中文品名：</label>
-                    <input type="text" class="item-cn" list="priceNameCnList" value="${itemData.nameCn || ''}" onchange="onItemCnChange(this)">
+                    <input type="text" class="item-cn" list="priceNameCnList" value="${escapeAttr(itemData.nameCn || '')}" onchange="onItemCnChange(this)">
                 </div>
                 <div class="field-row">
                     <label>英文品名：</label>
-                    <input type="text" class="item-en" list="priceNameEnList" value="${itemData.nameEn || ''}">
+                    <input type="text" class="item-en" list="priceNameEnList" value="${escapeAttr(itemData.nameEn || '')}">
                 </div>
 
                 <div class="item-row-pair">
@@ -1899,15 +1924,16 @@ window.addQuoteRow = function(itemData = {}) {
                         <input type="text" class="item-brand-other" placeholder="輸入實際廠牌名稱" autocomplete="off" oninput="onQuoteBrandOtherInput(this)" style="display:none;">
                         <small class="quote-brand-restriction"></small>
                         <input type="hidden" class="item-product-line" value="${escapeAttr(itemData.productLine || '')}">
-                        <input type="hidden" class="item-product-type" value="${itemData.productType || ''}">
+                        <input type="hidden" class="item-product-type" value="${escapeAttr(itemData.productType || '')}">
                         <input type="hidden" class="item-brand-id" value="${escapeAttr(itemData.brandId || brandIdForName(itemData.brand || ''))}">
-                        <input type="hidden" class="item-product-id" value="${itemData.productId || ''}">
+                        <input type="hidden" class="item-product-id" value="${escapeAttr(itemData.productId || '')}">
+                        <input type="hidden" class="item-unit" value="${escapeAttr(itemData.unit || '')}">
                     </div>
                 </div>
 
                 <div class="field-row">
                     <label>規格：</label>
-                    <textarea class="item-spec" placeholder=" ">${itemData.spec || ''}</textarea>
+                    <textarea class="item-spec" placeholder=" ">${escapeAttr(itemData.spec || '')}</textarea>
                 </div>
                 <details class="quote-extra-fields no-print">
                     <summary>＋ 更多資訊</summary>
@@ -1960,6 +1986,10 @@ window.onItemModelChange = async function(input) {
     const value = input.value.trim();
     const row = input.closest('tr');
     const brand = quoteRowBrandValue(row);
+    if (input.dataset.autofillStatus === 'matched' && row?.querySelector('.item-product-id')?.value
+        && input.dataset.matchedProductCode === normalizeItemCodeLoose(value)) return;
+    const scope = quoteProductChecks.get(input)?.scope
+        || window.captureSalesFormEdits?.(['.item-cn','.item-en','.item-spec','.inc-price','.item-origin','.item-lead-time'], row);
     const check = {};
     quoteProductChecks.set(input, check);
     clearQuickProductButton(input);
@@ -1970,7 +2000,7 @@ window.onItemModelChange = async function(input) {
     });
     input.dataset.autofillStatus = value ? 'checking' : '';
     if (!value) return;
-    const isCurrent = () => quoteProductChecks.get(input) === check && input.value.trim() === value
+    const isCurrent = () => (scope?.current() ?? true) && quoteProductChecks.get(input) === check && input.value.trim() === value
         && quoteRowBrandValue(row) === brand && row?.isConnected !== false;
     try {
         const matches = await findProductsByCode(value, {throwOnError:true});
@@ -1983,7 +2013,7 @@ window.onItemModelChange = async function(input) {
             return;
         }
         input.dataset.autofillStatus = 'matched';
-        applyQuoteProductMatch(row, match);
+        applyQuoteProductMatch(row, match, scope?.changes());
     } catch (_) {
         if (!isCurrent()) return;
         input.dataset.autofillStatus = 'error';
@@ -2092,6 +2122,7 @@ function quoteDraftStorageKey() {
         : accountKey;
 }
 let editingQuoteNo = '';
+let savedQuoteFormContent = '';
 
 function updateQuoteEditingBanner() {
     const banner = document.getElementById('quoteEditingBanner');
@@ -2143,9 +2174,11 @@ window.saveLoadedQuoteAsNew = async function() {
 // 重新打開系統時都能接著剛剛還沒印完的那張繼續打，不會憑空消失。
 // 只有按「製作下一張估價單」才會真的清空、換成全新的草稿。
 function saveQuoteDraft() {
-    if (!currentUser || restoringQuoteDraft) return;
+    if (!currentUser || restoringQuoteDraft || pendingQuoteDraftChoice) return;
     try {
         const items = Array.from(document.querySelectorAll('#quoteItems tr')).map(row => ({
+            productId: row.querySelector('.item-product-id')?.value || '',
+            unit: row.querySelector('.item-unit')?.value || '',
             nameEn: row.querySelector('.item-en')?.value || '',
             nameCn: row.querySelector('.item-cn')?.value || '',
             model: row.querySelector('.item-model')?.value || '',
@@ -2161,6 +2194,7 @@ function saveQuoteDraft() {
         }));
 
         const draft = {
+            savedAt: new Date().toISOString(),
             company: currentCompany,
             clientName: document.getElementById('clientName')?.value || '',
             ordererName: document.getElementById('ordererName')?.value || '',
@@ -2173,6 +2207,10 @@ function saveQuoteDraft() {
             editingQuoteNo,
             items
         };
+        const {savedAt, ...content} = draft;
+        if (JSON.stringify(content) === savedQuoteFormContent) return;
+        if (!draft.clientName && !draft.ordererName && !draft.remarks && !draft.editingQuoteNo
+            && !draft.items.some(item => item.model || item.nameCn || item.nameEn || item.spec || Number(item.price))) return;
         localStorage.setItem(quoteDraftStorageKey(), JSON.stringify(draft));
     } catch (e) {
         console.error('儲存估價單草稿失敗：', e);
@@ -2194,13 +2232,14 @@ function loadQuoteDraft() {
 // 再逐一還原表頭欄位跟每一列品項
 function restoreQuoteDraft(draft) {
     restoringQuoteDraft = true;
+    savedQuoteFormContent = '';
     applyCompanyTheme(draft.company || 'yushin');
 
     document.getElementById('clientName').value = draft.clientName || '';
     document.getElementById('ordererName').value = draft.ordererName || '';
     document.getElementById('quoteDate').value = draft.quoteDate || '';
     document.getElementById('discountRateInput').value = draft.discountRate || 0;
-    document.getElementById('validDays').value = draft.validDays || 90;
+    document.getElementById('validDays').value = draft.validDays ?? salesFormValidDays();
     document.getElementById('quoteRemarks').value = draft.remarks || '';
 
     document.getElementById('quoteItems').innerHTML = '';
@@ -2266,7 +2305,7 @@ function collectCurrentQuoteRecord() {
             model: row.querySelector('.item-model').value, brand: quoteRowBrandValue(row),
             brandId: row.querySelector('.item-brand-id')?.value || brandIdForName(quoteRowBrandValue(row)),
             productLine: row.querySelector('.item-product-line').value, productType: row.querySelector('.item-product-type').value,
-            productId, productMasterMatched: !!productId, spec: row.querySelector('.item-spec').value,
+            productId, productMasterMatched: !!productId, unit: row.querySelector('.item-unit')?.value || '', spec: row.querySelector('.item-spec').value,
             ...quoteExtraDataFromRow(row), qty: row.querySelector('.qty').value,
             price: row.querySelector('.inc-price').value, exPrice: row.querySelector('.ex-price').value,
             subtotal: row.querySelector('.subtotal-inc').value
@@ -2456,6 +2495,10 @@ window.openSavedThreeQuoteRecord = async function(quoteNo) {
         restoringQuoteDraft = true;
         actuallySwitchMainTab('quote-system');
         switchQuoteView('create', document.getElementById('qsub-create'));
+        if (pendingQuoteDraftChoice) {
+            document.querySelector('#quoteDraftChoice button')?.focus();
+            return;
+        }
         applyCompanyTheme(baseQuote.company || source.company || 'yushin');
         populateSalesDropdown();
 
@@ -2649,11 +2692,9 @@ function persistQuoteOutputRecord(quoteData, outputLabel = '輸出') {
             quoteHistorySearchResults = quoteHistorySearchResults.map(row => row.id === saved.id ? saved : row);
             writeAppDataCache('quotes', myQuotesCache);
         }
-        if (!editingQuoteNo) {
-            setQuoteEditingContext(quoteData.quoteNo);
-            setQuoteOwnerSelection(quoteData, true);
-            saveQuoteDraft();
-        }
+        if (generation !== sessionDataGeneration) return;
+        globalThis.recordSalesFormSuccess?.(quoteData.ordererName, quoteData.items);
+        globalThis.finishQuoteDraftSave?.(quoteData);
         if (quoteData.sourceType === DOCUMENT_TYPES.FORECAST && quoteData.sourceId) {
             return db.collection('forecasts').doc(quoteData.sourceId).set({
                 linkedDocuments: firebase.firestore.FieldValue.arrayUnion(documentLink(DOCUMENT_TYPES.QUOTE, quoteData.quoteNo, 'created')),
@@ -3201,6 +3242,10 @@ async function fetchAndFillQuote(qNo) {
         restoringQuoteDraft = true;
         actuallySwitchMainTab('quote-system');
         switchQuoteView('create');
+        if (pendingQuoteDraftChoice) {
+            document.querySelector('#quoteDraftChoice button')?.focus();
+            return;
+        }
         applyCompanyTheme(data.company || 'yushin');
         populateSalesDropdown();
 
@@ -3263,6 +3308,10 @@ window.openQuoteFromAdmin = async function(quoteNo) {
         restoringQuoteDraft = true;
         actuallySwitchMainTab('quote-system');
         switchQuoteView('create', document.getElementById('qsub-create'));
+        if (pendingQuoteDraftChoice) {
+            document.querySelector('#quoteDraftChoice button')?.focus();
+            return;
+        }
         applyCompanyTheme(source.company || 'yushin');
         populateSalesDropdown();
 
@@ -3320,6 +3369,10 @@ window.copyQuoteAsNew = async function(quoteNo) {
         await ensureSalesListLoaded();
         actuallySwitchMainTab('quote-system');
         switchQuoteView('create', document.getElementById('qsub-create'));
+        if (pendingQuoteDraftChoice) {
+            document.querySelector('#quoteDraftChoice button')?.focus();
+            return;
+        }
         applyCompanyTheme(source.company || 'yushin');
         document.getElementById('clientName').value = source.clientName || '';
         document.getElementById('ordererName').value = source.ordererName || '';
@@ -3921,7 +3974,8 @@ window.markQuoteAsDeal = async function(quoteNo) {
                 brandId:sourceItem.brandId||priceMatch?.brandId||brandIdForName(brand),
                 productLine:sourceItem.productLine||priceMatch?.productLine||'',
                 productType:sourceItem.productType||priceMatch?.productType||'',
-                spec:sourceItem.spec||priceMatch?.spec||'', supplier:priceMatch?.supplier||'',
+                spec:sourceItem.spec||priceMatch?.spec||'', unit:sourceItem.unit||priceMatch?.unit||'',
+                origin:sourceItem.origin||priceMatch?.origin||'', hospitalItemCode:sourceItem.hospitalItemCode||'', supplier:priceMatch?.supplier||'',
                 qty:Number(sourceItem.qty||1), unitPrice:parseMoney(sourceItem.price||0),
                 procurementType:'PURCHASING_PO', fulfillmentType:'WAREHOUSE'
             });
@@ -3945,13 +3999,12 @@ window.markQuoteAsDeal = async function(quoteNo) {
             ownerUid:q.ownerUid||'',
             salesName:stripPhoneSuffix(q.salesName||''),
             salesCode:q.salesCode||salesCodeForName(q.salesName),
-            company:q.company||'',
-            invoiceTitle:q.clientName||''
+            company:q.company||''
         };
         const title=document.getElementById('orderModalTitle');
         if(title)title.innerText=`估價單 ${quoteNo} 成交 → 建立訂單`;
-        const invoice=document.getElementById('orderInvoiceTitle');
-        if(invoice)invoice.value=q.clientName||'';
+        setOrderEntryCompany(q.company, true);
+        confirmSalesFormCustomer('order');
         window.scrollTo({top:0,behavior:'smooth'});
     } catch(err) {
         alert('開啟訂單失敗：'+err.message + '\n請確認目前這筆資料及連線／權限，重試前先查詢作業結果；若持續失敗，請聯絡管理員。');

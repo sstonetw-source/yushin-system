@@ -368,6 +368,7 @@ window.addEventListener('DOMContentLoaded', () => {
     document.addEventListener('input', blockReadonlyEdit, true);
 
     window.initializeWorkspaceMenus?.();
+    installSalesFormMemory();
 
     // 估價單表單的草稿自動儲存：只要在「建立估價單」區塊裡打字/選擇/切換任何東西，
     // 都會（debounce 一下）把目前整份內容存到本機瀏覽器，這樣關掉分頁重開也不會不見。

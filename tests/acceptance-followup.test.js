@@ -10,7 +10,7 @@ test('quote drafts are isolated by authenticated UID and administrator preview r
  assert.equal(c.quoteDraftStorageKey(),'quote_draft_v2:admin-A');
  c.currentUserRole='sales';assert.equal(c.quoteDraftStorageKey(),'quote_draft_v2:admin-A:preview:sales');
  c.currentUserRole='engineer';assert.equal(c.quoteDraftStorageKey(),'quote_draft_v2:admin-A:preview:engineer');
- assert.match(functionSource('saveQuoteDraft'),/if \(!currentUser \|\| restoringQuoteDraft\) return/);
+ assert.match(functionSource('saveQuoteDraft'),/if \(!currentUser \|\| restoringQuoteDraft \|\| pendingQuoteDraftChoice\) return/);
  assert.match(functionSource('loadQuoteDraft'),/if \(!currentUser\) return null/);
  assert.match(src,/uid === currentUser\?\.uid && generation === sessionDataGeneration/);
 });

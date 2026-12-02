@@ -8,6 +8,8 @@ function fixture({role='sales',uid='sales1',code='S01',previous='YS-20261101-S01
  const g=quoteNumberGenerator(db,{role,uid,code}),c=g.context;
  Object.assign(c,{currentUserName:'本人',salesList:people,confirm:()=>true,quoteNoGeneration:0,editingQuoteNo:'historical',
   quoteOwnerFromSelection:()=>selected,setQuoteOwnerSelection:o=>{selected={...o};},isSelectableCommercialOwner:p=>['admin','sales','engineer'].includes(p.role)&&p.active!==false&&!!p.code&&!!p.name,
+  salesFormValidDays:()=> '45',clearSalesFormCustomer:()=>{},showQuoteDraftChoice:()=>{},activeQuoteOptionalFields:new Set(),
+  localStorage:{removeItem:()=>{}},quoteDraftStorageKey:()=> 'quote-draft',
   document:{getElementById:id=>nodes[id]||(nodes[id]={value:'old',innerHTML:'old'})},setQuoteEditingContext:no=>{c.editingQuoteNo=no;},setQuoteOutputStatus:()=>{},
   initDate:()=>{nodes.quoteDate={value:'2026/11/01'};},getFormattedDateCode:()=>'20261101',populateSalesDropdown:()=>{},addQuoteRow:()=>{},calculateTotals:()=>{},saveQuoteDraft:()=>{},updateSalesPhoneDisplay:()=>{}});
  c.generateQuoteNo=()=>c.window.generateQuoteNo();vm.runInContext(next,c);
@@ -15,7 +17,7 @@ function fixture({role='sales',uid='sales1',code='S01',previous='YS-20261101-S01
 }
 test('same group increments locally while refreshing the date and retaining its actor ownership',async()=>{
  const f=fixture();await f.c.window.startNextQuote();assert.equal(f.nodes.quoteNo.value,'YS-20261101-S01-10');assert.equal(f.reads.length,0);
- assert.equal(f.nodes.quoteDate.value,'2026/11/01');assert.equal(f.owner().ownerUid,'sales1');assert.equal(f.nodes.clientName.value,'');
+ assert.equal(f.nodes.quoteDate.value,'2026/11/01');assert.equal(f.owner().ownerUid,'sales1');assert.equal(f.nodes.clientName.value,'');assert.equal(f.nodes.validDays.value,'45');
 });
 test('a new day looks up the correct owner group instead of continuing yesterday',async()=>{
  const f=fixture({previous:'YS-20261031-S01-99',records:[{quoteNo:'YS-20261101-S01-03',ownerUid:'sales1',salesCode:'S01'}]});

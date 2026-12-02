@@ -6,6 +6,7 @@
         const required=$('orderTransactionType')?.value==='直';
         const invoice=$('orderInvoiceTitle');
         if(invoice){invoice.disabled=!required;invoice.required=required;invoice.setAttribute('aria-required',String(required));}
+        const options=$('invoiceTitleChoices')?.querySelector('select');if(options)options.disabled=!required;
         const marker=$('orderInvoiceTitleRequired');if(marker)marker.hidden=!required;
     };
     root.refreshOrderEntrySummary=function(){
