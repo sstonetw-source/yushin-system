@@ -32,7 +32,8 @@ async function createOrResumeNewOrder(data) {
     const legacyForecastKey=forecast?`${orderDraftStorageKey()}:forecast:${forecast.id}:pending_order_id`:'';
     let orderId=localStorage.getItem(key)|| (legacyForecastKey&&localStorage.getItem(legacyForecastKey));
     if(!orderId){
-        orderId=db.collection('orders').doc().id;
+        // The same unsent draft can be restored in two tabs. Both must commit the same document.
+        orderId=(typeof orderEntryDraftId !== 'undefined' && orderEntryDraftId) || db.collection('orders').doc().id;
         // 記下編號後才寫入雲端；斷線後重試仍會指向同一張訂單。
         localStorage.setItem(key,orderId);
     }

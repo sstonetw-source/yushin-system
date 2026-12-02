@@ -376,14 +376,18 @@ async function confirmSalesFormCustomer(mode, {preserve = false} = {}) {
         if (!current()) return;
         const primary = quote ? data.defaultQuoteTitle || data.quoteTitle : data.defaultInvoiceTitle || data.invoiceTitle;
         const raw = quote ? data.quoteTitles : data.invoiceTitles;
+        if (!quote && data.quoteOptionalFields?.includes('hospitalItemCode')) {
+            const details = document.getElementById('orderProductDetails');
+            if (details) details.open = true;
+        }
         const options = [primary, ...(Array.isArray(raw) ? raw.filter(x => typeof x === 'string') : [])];
         if (!preserve && primary && !before && !field.value && salesFormFieldEdits.get(field) === revision) field.value = primary;
         renderSalesFormTitleChoices(mode, field, options);
-        if (quote && options.filter(Boolean).length === 0) {
+        if (quote && options.filter(Boolean).length <= 1) {
             const records = await salesFormHistory('quote', name);
             if (!current()) return;
             records.sort((a,b) => String(b.quoteDate || '').localeCompare(String(a.quoteDate || '')));
-            renderSalesFormTitleChoices(mode, field, records.map(record => record.clientName));
+            renderSalesFormTitleChoices(mode, field, [...options, ...records.map(record => record.clientName)]);
         }
     } catch (_) { /* Manual entry is available when the master is offline. */ }
     await delivery;
@@ -552,5 +556,53 @@ window.finishQuoteDraftSave = quote => {
         const {savedAt, ...content} = draft;
         savedQuoteFormContent = JSON.stringify(content);
         localStorage.removeItem(quoteDraftStorageKey());
+    }
+};
+
+window.saveSalesFormCustomerDefault = async function(button, kind) {
+    const quote = kind === 'quote';
+    const delivery = kind === 'delivery';
+    const mode = quote ? 'quote' : 'order';
+    const customer = salesFormCustomerName(mode);
+    if (!customer || salesFormCustomerConfirmed[mode] !== customer) {
+        showActionFeedback('請先選擇客戶。', 'warning');
+        return;
+    }
+    const title = document.getElementById(quote ? 'clientName' : 'orderInvoiceTitle');
+    const value = delivery ? window.orderShippingInstructions?.()?.mode : title?.value.trim();
+    if (delivery ? !['PICKUP','SALES_SHIP','CUSTOMER_SHIP'].includes(value) : (!value || title.disabled)) {
+        showActionFeedback(delivery ? '請先選擇交付方式。' : '請先填寫抬頭。', 'warning');
+        return;
+    }
+    const customerId = customerIdForName(customer);
+    const session = sessionDataGeneration;
+    const state = beginActionButton(button, '儲存中…');
+    if (!state) return;
+    try {
+        await runRoleTransaction(async transaction => {
+            const ref = db.collection('customers').doc(customerId);
+            const snapshot = await transaction.get(ref);
+            if (session !== sessionDataGeneration) throw new Error('登入身分已變更。');
+            const data = snapshot.exists ? snapshot.data() : {};
+            if (data.active === false) throw new Error('此客戶已停用。');
+            const patch = snapshot.exists ? {} : {customerId,name:customer,active:true};
+            if (delivery) patch.defaultDeliveryMode = value;
+            else {
+                const defaultKey = quote ? 'defaultQuoteTitle' : 'defaultInvoiceTitle';
+                const choicesKey = quote ? 'quoteTitles' : 'invoiceTitles';
+                const choices = Array.isArray(data[choicesKey]) ? data[choicesKey] : [];
+                patch[defaultKey] = value;
+                patch[choicesKey] = [...new Set([value,data[defaultKey],...choices].filter(title => typeof title === 'string' && title))].slice(0,8);
+            }
+            transaction.set(ref, {...patch, updatedAt:new Date().toISOString()}, {merge:true});
+        });
+        if (session === sessionDataGeneration) {
+            window.invalidateSalesFormCustomer(customerId);
+            showActionFeedback('已更新客戶預設值。');
+        }
+    } catch (error) {
+        if (session === sessionDataGeneration) showActionFeedback('客戶預設值未儲存：' + error.message, 'warning');
+    } finally {
+        endActionButton(button, state);
     }
 };

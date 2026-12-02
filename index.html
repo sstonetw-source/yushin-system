@@ -648,7 +648,7 @@
                 </div>
             </div>
             <div class="meta-section">
-                <div class="meta-row"><label>抬頭：</label><input type="text" id="clientName" autocomplete="off"><div id="quoteTitleChoices" class="no-print"></div></div>
+                <div class="meta-row"><label>抬頭：</label><input type="text" id="clientName" autocomplete="off"><div class="no-print sales-form-customer-default"><div id="quoteTitleChoices"></div><button type="button" class="btn-small btn-secondary" onclick="saveSalesFormCustomerDefault(this,'quote')">設為預設估價抬頭</button></div></div>
                 <div class="meta-row no-print"><label>客戶名稱：</label><input type="text" id="ordererName" autocomplete="off" placeholder="搜尋客戶名稱（僅供內部管理）" onchange="applyCurrentQuoteCustomerPreferences()"></div>
                 <div class="meta-row-three">
                     <div><label>負責業務：</label><select id="salesName" onchange="onSalesChange()"><option value="">請選擇負責業務</option></select><span id="salesPhone" style="margin-left:6px;font-size:11px;color:#333;"></span></div>
@@ -1144,14 +1144,14 @@
                     <label for="orderDeliveryChoice">由誰送客戶（整張訂單共用）</label><select id="orderDeliveryChoice" onchange="onOrderDeliveryChoiceChange()"><option value="BUSINESS">業務送客戶</option><option value="CUSTOMER">倉庫寄客戶</option><option value="DIRECT">原廠直接送客戶</option></select>
                     <input type="hidden" id="orderFulfillmentType" value="WAREHOUSE"><input type="hidden" id="orderWarehouse" value="">
                     <div id="orderEntryDeliverySummary" class="order-entry-summary" aria-live="polite"></div>
-                    <details class="order-entry-details" id="orderRecipientDetails"><summary>收件資訊</summary><div id="orderShippingFields"></div></details>
+                    <details class="order-entry-details" id="orderRecipientDetails"><summary>收件資訊</summary><div id="orderShippingFields"></div><button type="button" class="btn-small btn-secondary" onclick="saveSalesFormCustomerDefault(this,'delivery')">設為客戶預設交付方式</button></details>
                 </div>
             </section>
             <section class="order-entry-section"><h4>其他資訊</h4>
             <details class="order-entry-details" id="orderTradeDetails" open><summary>交易與發票資訊</summary><div class="form-grid">
                 <div><label for="orderCompany">公司</label><select id="orderCompany"><option value="yushin">又鑫 (YS)</option><option value="morningstar">辰星 (MS)</option><option value="MULTI-LIFE">鼎新 (DS)</option></select></div>
                 <div><label for="orderTransactionType">交易方式 <span aria-hidden="true">*</span></label><select id="orderTransactionType" required aria-required="true" onchange="syncOrderInvoiceTitleRequirement()"><option value="">請選擇交易方式</option><option value="直">直（開發票）</option><option value="借">借（不開發票）</option><option value="扣">扣（扣寄款）</option></select></div>
-                <div><label for="orderInvoiceTitle">發票抬頭 <span id="orderInvoiceTitleRequired" aria-hidden="true" hidden>*</span></label><input type="text" id="orderInvoiceTitle" disabled><div id="invoiceTitleChoices"></div></div>
+                <div><label for="orderInvoiceTitle">發票抬頭 <span id="orderInvoiceTitleRequired" aria-hidden="true" hidden>*</span></label><input type="text" id="orderInvoiceTitle" disabled><div class="sales-form-customer-default"><div id="invoiceTitleChoices"></div><button type="button" class="btn-small btn-secondary" onclick="saveSalesFormCustomerDefault(this,'invoice')">設為預設發票抬頭</button></div></div>
             </div></details>
             <details class="order-entry-details"><summary>備註</summary><div class="form-grid">
                 <input type="hidden" id="orderDateInput">

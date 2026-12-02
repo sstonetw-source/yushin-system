@@ -2495,6 +2495,10 @@ window.openSavedThreeQuoteRecord = async function(quoteNo) {
         restoringQuoteDraft = true;
         actuallySwitchMainTab('quote-system');
         switchQuoteView('create', document.getElementById('qsub-create'));
+        if (pendingQuoteDraftChoice) {
+            document.querySelector('#quoteDraftChoice button')?.focus();
+            return;
+        }
         applyCompanyTheme(baseQuote.company || source.company || 'yushin');
         populateSalesDropdown();
 
@@ -3238,6 +3242,10 @@ async function fetchAndFillQuote(qNo) {
         restoringQuoteDraft = true;
         actuallySwitchMainTab('quote-system');
         switchQuoteView('create');
+        if (pendingQuoteDraftChoice) {
+            document.querySelector('#quoteDraftChoice button')?.focus();
+            return;
+        }
         applyCompanyTheme(data.company || 'yushin');
         populateSalesDropdown();
 
@@ -3300,6 +3308,10 @@ window.openQuoteFromAdmin = async function(quoteNo) {
         restoringQuoteDraft = true;
         actuallySwitchMainTab('quote-system');
         switchQuoteView('create', document.getElementById('qsub-create'));
+        if (pendingQuoteDraftChoice) {
+            document.querySelector('#quoteDraftChoice button')?.focus();
+            return;
+        }
         applyCompanyTheme(source.company || 'yushin');
         populateSalesDropdown();
 
@@ -3357,6 +3369,10 @@ window.copyQuoteAsNew = async function(quoteNo) {
         await ensureSalesListLoaded();
         actuallySwitchMainTab('quote-system');
         switchQuoteView('create', document.getElementById('qsub-create'));
+        if (pendingQuoteDraftChoice) {
+            document.querySelector('#quoteDraftChoice button')?.focus();
+            return;
+        }
         applyCompanyTheme(source.company || 'yushin');
         document.getElementById('clientName').value = source.clientName || '';
         document.getElementById('ordererName').value = source.ordererName || '';

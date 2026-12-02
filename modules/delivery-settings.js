@@ -112,7 +112,7 @@
           if(rows.length>=30)throw Error('每個客戶最多 30 個常用地址。');
           rows.push({id,label:p.contact,contact:p.contact,phone:p.phone,address:p.address});
         }
-        const defaultId=setDefault||!rows.some(a=>a.id===data.defaultShippingAddressId)?id:data.defaultShippingAddressId;
+        const defaultId=setDefault?id:(data.defaultShippingAddressId||'');
         if(!existing||defaultId!==data.defaultShippingAddressId){
           tx.set(ref,{customerId:key,name,active:true,shippingAddresses:rows,defaultShippingAddressId:defaultId,updatedAt:new Date().toISOString()},{merge:true});
         }

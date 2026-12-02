@@ -288,3 +288,14 @@ test('new order allows fifteen lines, rejects sixteen before writes and resumes 
  const result=await f.c.commitOrderCreation('LEGACY',{...f.data,items});
  assert.equal(result.data.items.length,16);assert.equal(f.writes.length,before);
 });
+
+test('two tabs restoring the same unsent draft use the same order identity', async () => {
+ const f=fixture(), feature=fs.readFileSync('src/features/orders/order-creation.js','utf8');
+ Object.assign(f.c,{window:{},orderEntryDraftId:'SHARED-DRAFT',ORDER_DRAFT_STORAGE_PREFIX:'draft',
+  localStorage:{getItem:k=>f.stored.get(k)||null,setItem:(k,v)=>f.stored.set(k,v),removeItem:k=>f.stored.delete(k)}});
+ vm.runInContext(feature.slice(feature.indexOf('function orderDraftStorageKey'),feature.indexOf('function orderDraftFieldValue')),f.c);
+ assert.equal((await f.c.createOrResumeNewOrder(f.data)).id,'SHARED-DRAFT');
+ f.stored.clear(); // The second tab can submit after the first tab clears the pending operation.
+ assert.equal((await f.c.createOrResumeNewOrder(f.data)).id,'SHARED-DRAFT');
+ assert.deepEqual(f.writes,[['set','orders/SHARED-DRAFT']]);
+});

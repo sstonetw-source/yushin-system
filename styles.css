@@ -5544,3 +5544,6 @@ button.sales-stat-card:disabled { cursor:wait; opacity:.65; }
 .quote-create-actions[inert], #printableQuote[inert] { opacity: .65; }
 #quoteTitleChoices:empty, #invoiceTitleChoices:empty { display: none; }
 #invoiceTitleChoices select, #quoteTitleChoices select { max-width: 100%; }
+
+.sales-form-customer-default { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; min-width: 0; }
+.sales-form-customer-default button { white-space: normal; }
