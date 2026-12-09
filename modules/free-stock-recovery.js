@@ -1,6 +1,9 @@
 /* Recover released free stock from durable flags on the existing location ledger. */
 (function(root){
+  const productionPage=()=>typeof APP_ENVIRONMENT!=='undefined'&&APP_ENVIRONMENT==='production';
+  const pendingMessage='待配貨紀錄已保留，請由管理員核對原釋放憑證與後端配貨進度。';
   async function recoverLocation({db,runTransaction,allocate,normalize,stockDocId,assertContext,stockId,actor}){
+    if(productionPage())throw Error(pendingMessage);
     assertContext();
     let initial=null;
     await runTransaction(async tx=>{
@@ -100,11 +103,12 @@
     document.getElementById('freeStockRecoveryStatus').textContent=loading?'正在處理釋放後的庫存分配…':errors.size?(errors.get('load')||'部分庫存分配尚未完成，請查看下方品項。'):rows.length?'庫存分配待處理。':hasMore?'還有待分配庫存，請按「處理更多」。':'庫存分配已更新。';
     const v2=root.YUSHIN_V2_RECOVERY_EMULATOR===true,label=document.getElementById('freeStockRecoveryQuantityLabel');
     if(label)label.textContent=v2?'釋放／已分配':'可用數量';
-    body.innerHTML=rows.map(s=>`<tr><td data-th="倉庫">${escapeHtml(name(s.warehouseId))}</td><td data-th="品項">${escapeHtml(s.itemCode||s.productKey)}<br>${escapeHtml(s.itemName||'')}</td><td data-th="${v2?'釋放／已分配':'可用數量'}">${v2?`${s.quantity}／${s.allocatedQty}`:Number(inventoryNumbers(s).available)}</td><td data-th="狀態">${escapeHtml(errors.get(s.id)||s.errorMessage||'等待分配')}</td><td data-th="操作"><button type="button" class="btn-secondary" onclick="retryFreeStockRecovery(${inlineJsValue(s.id)},this)" ${busy.has(s.id)||s.status==='blocked'?'disabled':''}>${v2?'接續配貨／核對結果':'重試分配'}</button></td></tr>`).join('');
+    body.innerHTML=rows.map(s=>`<tr><td data-th="倉庫">${escapeHtml(name(s.warehouseId))}</td><td data-th="品項">${escapeHtml(s.itemCode||s.productKey)}<br>${escapeHtml(s.itemName||'')}</td><td data-th="${v2?'釋放／已分配':'可用數量'}">${v2?`${s.quantity}／${s.allocatedQty}`:Number(inventoryNumbers(s).available)}</td><td data-th="狀態">${escapeHtml(productionPage()?pendingMessage:errors.get(s.id)||s.errorMessage||'等待分配')}</td><td data-th="操作">${productionPage()?'待後端核對':`<button type="button" class="btn-secondary" onclick="retryFreeStockRecovery(${inlineJsValue(s.id)},this)" ${busy.has(s.id)||s.status==='blocked'?'disabled':''}>${v2?'接續配貨／核對結果':'重試分配'}</button>`}</td></tr>`).join('');
     const more=document.getElementById('freeStockRecoveryMore');if(more)more.hidden=!hasMore;
     if(more)more.textContent=v2?'讀取更多來源（20）':'處理更多（50）';
   };
   const recover=async(stockId,who)=>{
+    if(productionPage())throw Error(pendingMessage);
     if(busy.has(stockId))return;const ticket=generation;busy.add(stockId);render();
     let confirmed=false;
     try{
@@ -144,7 +148,7 @@
         errors.delete('load');const next=page.docs.map(d=>({...d.data(),id:d.id}));rows=more?[...rows,...next.filter(s=>!rows.some(r=>r.id===s.id))]:next;
         cursor=page.docs.at(-1)||null;hasMore=page.size===50;render();
         // Do not loop through every historical row on opening a page.
-        for(const stock of process?next:[]){guard(who)();if(ticket!==generation)return;try{await recover(stock.id,who);}catch(err){if(identity()!==who)return;}}
+        for(const stock of process&&!productionPage()?next:[]){guard(who)();if(ticket!==generation)return;try{await recover(stock.id,who);}catch(err){if(identity()!==who)return;}}
       }catch(err){if(identity()===who&&ticket===generation){errors.set('load',err.message);showActionFeedback('待分配庫存讀取未完成：'+err.message,'warning');}}
       finally{if(identity()===who&&ticket===generation){loading=null;render();}}
     })();render();return loading;
@@ -156,6 +160,7 @@
   root.onFreeStockReleased=function(ids,uid,role){
     if(!allowed()||currentUser?.uid!==uid||currentUserRole!==role)return;
     if(root.YUSHIN_V2_RECOVERY_EMULATOR===true){root.loadFreeStockRecovery(false,false);return;}
+    if(productionPage()){root.loadFreeStockRecovery(false,false);return;}
     for(const id of ids)scheduled.add(id);
     if(timer!==null)return;const who=identity(),ticket=generation;
     timer=setTimeout(async()=>{
