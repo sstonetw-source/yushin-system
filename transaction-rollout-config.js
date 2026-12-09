@@ -10,7 +10,7 @@
         && (path === '/yushin-system' || path.startsWith('/yushin-system/'));
     // The service workflow release requires Rules and Functions to be published first.
     scope.YUSHIN_PRODUCTION_SERVICE_CASE_BACKEND = orderReservationProductionSite;
-    scope.YUSHIN_PRODUCTION_QUICK_PURCHASE_CONFIG_VERSION = '20261112-v3-custody-cutover-1';
+    scope.YUSHIN_PRODUCTION_QUICK_PURCHASE_CONFIG_VERSION = '20261209-recovery-candidate-1';
     // Authorized activation: match the deployed production backend and database retirement gates.
     // Overwrite stale global values; the caller must never inherit an unintended true gate.
     scope.YUSHIN_PRODUCTION_RECEIVING_BACKEND = orderReservationProductionSite;
@@ -67,6 +67,8 @@
     scope.YUSHIN_PRODUCTION_QUICK_PURCHASE = orderReservationProductionSite;
     // Retain this lock after cutover, including when suspending the quick route.
     scope.YUSHIN_PRODUCTION_QUICK_PURCHASE_LEGACY_BLOCKED = orderReservationProductionSite;
+    // Activate only after the matching recovery backend has been deployed and verified.
+    scope.YUSHIN_PRODUCTION_FREE_STOCK_RECOVERY_BACKEND = false;
     // Enable all custody routes together on the authorized production site.
     for (const kind of ['LIFECYCLE','SHIPMENT','DELIVERY','RETURN']) {
         scope['YUSHIN_PRODUCTION_V3_CUSTODY_'+kind+'_BACKEND'] = orderReservationProductionSite;

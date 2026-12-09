@@ -200,3 +200,8 @@ const {createManualStockCallables}=require('./manual-stock-service');
 const manualStockCallables=createManualStockCallables({onCall,HttpsError,getDatabase:getFirestore});
 exports.commitV2ManualInventory=manualStockCallables.commitV2ManualInventory;
 exports.commitV2InventoryCount=manualStockCallables.commitV2InventoryCount;
+
+const {createFreeStockRecoveryCallables}=require('./free-stock-recovery-callable');
+const freeStockRecovery=createFreeStockRecoveryCallables({onCall,HttpsError,getDatabase:getFirestore});
+exports.listV2FreeStockRecovery=freeStockRecovery.listV2FreeStockRecovery;
+exports.resumeV2FreeStockRecovery=freeStockRecovery.resumeV2FreeStockRecovery;

@@ -544,7 +544,8 @@ async function commitOrderLocationLifecycleAndRecover(db,uid,input,env=process.e
  // Keep the original two-source recovery contract. A whole-order receipt can
  // contain up to ten releases; each durable source still resumes independently.
  for(let index=0;index<releaseIds.length;index+=2){
-  const recovered=await continueCommittedV2FreeStock(db,uid,releaseIds.slice(index,index+2));
+  const recovered=await continueCommittedV2FreeStock(db,uid,releaseIds.slice(index,index+2),5,
+   db.projectId==='yu-shing-company'?'CANCELLED_ORDER_RELEASE':'');
   sources.push(...recovered.sources);
  }
  return {...committed,postCommitAllocation:{

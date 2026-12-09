@@ -1,6 +1,11 @@
 /* Recover released free stock from durable flags on the existing location ledger. */
 (function(root){
   const productionPage=()=>typeof APP_ENVIRONMENT!=='undefined'&&APP_ENVIRONMENT==='production';
+  const productionRecoveryEnabled=()=>productionPage()
+    &&root.YUSHIN_PRODUCTION_FREE_STOCK_RECOVERY_BACKEND===true
+    &&root.location?.origin==='https://sstonetw-source.github.io'
+    &&(root.location?.pathname==='/yushin-system'||root.location?.pathname?.startsWith('/yushin-system/'));
+  const recoveryBackendEnabled=()=>root.YUSHIN_V2_RECOVERY_EMULATOR===true||productionRecoveryEnabled();
   const pendingMessage='待配貨紀錄已保留，請由管理員核對原釋放憑證與後端配貨進度。';
   async function recoverLocation({db,runTransaction,allocate,normalize,stockDocId,assertContext,stockId,actor}){
     if(productionPage())throw Error(pendingMessage);
@@ -51,17 +56,27 @@
   }
   async function callV2Recovery(name,payload){
     const local=host=>host==='localhost'||host==='127.0.0.1';
-    if(root.YUSHIN_V2_RECOVERY_EMULATOR!==true||!local(root.location?.hostname)
-      ||typeof firebase==='undefined'||!firebase.auth||!firebase.functions)throw Error('庫存續傳僅限本機 Emulator。');
-    const uid=currentUser?.uid,role=currentUserRole,auth=firebase.auth(),functions=firebase.app().functions('asia-east1');
-    if(auth.app?.options?.projectId!=='demo-yushin'||functions.app?.options?.projectId!=='demo-yushin'
-      ||!local(auth.emulatorConfig?.host)||auth.emulatorConfig?.port!==9099)throw Error('庫存續傳只允許本機 demo-yushin Auth／Functions Emulator。');
+    const production=productionRecoveryEnabled();
+    const emulator=root.YUSHIN_V2_RECOVERY_EMULATOR===true&&!productionPage()&&local(root.location?.hostname);
+    if(!production&&!emulator)throw Error('庫存續傳尚未在目前環境啟用。');
+    const uid=currentUser?.uid,role=currentUserRole;
+    if(typeof firebase==='undefined'||!firebase.auth||!firebase.app)throw Error('庫存續傳連線尚未載入。');
+    if(!firebase.functions){
+      if(typeof ensureFormalPurchaseFunctionsCompat!=='function')throw Error('庫存續傳連線尚未載入。');
+      await ensureFormalPurchaseFunctionsCompat();
+    }
+    const project=production?'yu-shing-company':'demo-yushin';
+    const auth=firebase.auth(),functions=firebase.app().functions('asia-east1');
     const check=()=>{
       if(!uid||auth.currentUser?.uid!==uid||currentUser?.uid!==uid||currentUserRole!==role
         ||!['admin','purchaser','warehouse'].includes(role)||!canReceiveInventoryCapability()||!canAccessPage('inventory'))
         throw Error('登入帳號或物流權限已變更，請重新開啟倉庫。');
+      if(auth.app?.options?.projectId!==project||functions.app?.options?.projectId!==project
+        ||(production&&(!productionRecoveryEnabled()||db.app?.options?.projectId!==project||auth.emulatorConfig))
+        ||(emulator&&(!local(auth.emulatorConfig?.host)||auth.emulatorConfig?.port!==9099)))
+        throw Error('庫存續傳的專案或環境已變更。');
     };
-    check();functions.useEmulator('127.0.0.1',5001);
+    check();if(emulator)functions.useEmulator('127.0.0.1',5001);
     const response=await functions.httpsCallable(name)(payload);check();return response?.data;
   }
   async function listV2Recovery(afterId=''){
@@ -101,29 +116,29 @@
     if(!panel||!body)return;panel.hidden=!allowed()||(!rows.length&&!errors.size&&!loading&&!hasMore);if(panel.hidden)return;
     const name=id=>warehouseMasterCache.find(w=>w.id===id)?.warehouseName||id;
     document.getElementById('freeStockRecoveryStatus').textContent=loading?'正在處理釋放後的庫存分配…':errors.size?(errors.get('load')||'部分庫存分配尚未完成，請查看下方品項。'):rows.length?'庫存分配待處理。':hasMore?'還有待分配庫存，請按「處理更多」。':'庫存分配已更新。';
-    const v2=root.YUSHIN_V2_RECOVERY_EMULATOR===true,label=document.getElementById('freeStockRecoveryQuantityLabel');
+    const v2=recoveryBackendEnabled(),label=document.getElementById('freeStockRecoveryQuantityLabel');
     if(label)label.textContent=v2?'釋放／已分配':'可用數量';
-    body.innerHTML=rows.map(s=>`<tr><td data-th="倉庫">${escapeHtml(name(s.warehouseId))}</td><td data-th="品項">${escapeHtml(s.itemCode||s.productKey)}<br>${escapeHtml(s.itemName||'')}</td><td data-th="${v2?'釋放／已分配':'可用數量'}">${v2?`${s.quantity}／${s.allocatedQty}`:Number(inventoryNumbers(s).available)}</td><td data-th="狀態">${escapeHtml(productionPage()?pendingMessage:errors.get(s.id)||s.errorMessage||'等待分配')}</td><td data-th="操作">${productionPage()?'待後端核對':`<button type="button" class="btn-secondary" onclick="retryFreeStockRecovery(${inlineJsValue(s.id)},this)" ${busy.has(s.id)||s.status==='blocked'?'disabled':''}>${v2?'接續配貨／核對結果':'重試分配'}</button>`}</td></tr>`).join('');
+    body.innerHTML=rows.map(s=>`<tr><td data-th="倉庫">${escapeHtml(name(s.warehouseId))}</td><td data-th="品項">${escapeHtml(s.itemCode||s.productKey)}<br>${escapeHtml(s.itemName||'')}</td><td data-th="${v2?'釋放／已分配':'可用數量'}">${v2?`${s.quantity}／${s.allocatedQty}`:Number(inventoryNumbers(s).available)}</td><td data-th="狀態">${escapeHtml(productionPage()&&!productionRecoveryEnabled()?pendingMessage:errors.get(s.id)||s.errorMessage||'等待分配')}</td><td data-th="操作">${productionPage()&&!productionRecoveryEnabled()?'待後端核對':`<button type="button" class="btn-secondary" onclick="retryFreeStockRecovery(${inlineJsValue(s.id)},this)" ${busy.has(s.id)||s.status==='blocked'?'disabled':''}>${v2?'接續配貨／核對結果':'重試分配'}</button>`}</td></tr>`).join('');
     const more=document.getElementById('freeStockRecoveryMore');if(more)more.hidden=!hasMore;
     if(more)more.textContent=v2?'讀取更多來源（20）':'處理更多（50）';
   };
   const recover=async(stockId,who)=>{
-    if(productionPage())throw Error(pendingMessage);
+    if(productionPage()&&!productionRecoveryEnabled())throw Error(pendingMessage);
     if(busy.has(stockId))return;const ticket=generation;busy.add(stockId);render();
     let confirmed=false;
     try{
       const source=rows.find(row=>row.id===stockId);
-      if(root.YUSHIN_V2_RECOVERY_EMULATOR===true&&!source)throw Error('請先重新讀取原待配貨來源。');
-      const result=root.YUSHIN_V2_RECOVERY_EMULATOR===true?await resumeV2Recovery(stockId):await recoverLocation({db,runTransaction:runRoleTransaction,allocate:(...args)=>allocateFreeReceiptStockToShortages(...args,invalidateWarehouseStockCache),
+      if(recoveryBackendEnabled()&&!source)throw Error('請先重新讀取原待配貨來源。');
+      const result=recoveryBackendEnabled()?await resumeV2Recovery(stockId):await recoverLocation({db,runTransaction:runRoleTransaction,allocate:(...args)=>allocateFreeReceiptStockToShortages(...args,invalidateWarehouseStockCache),
         normalize:inventoryNumbers,stockDocId:warehouseStockDocId,assertContext:guard(who),stockId,actor:deliveryActor()});
       guard(who)();if(ticket!==generation)return;
-      if(root.YUSHIN_V2_RECOVERY_EMULATOR===true&&(source.productKey!==result.productKey
+      if(recoveryBackendEnabled()&&(source.productKey!==result.productKey
         ||source.warehouseId!==result.warehouseId||source.quantity!==result.maxQty))throw Error('配貨來源回覆不一致，請重新核對原列。');
       confirmed=true;
       errors.delete(stockId);
       if(result.completed)rows=rows.filter(s=>s.id!==stockId);
-      else if(root.YUSHIN_V2_RECOVERY_EMULATOR===true){source.allocatedQty=result.allocatedQty;errors.set(stockId,'本次進度已確認，尚有後續步驟，請沿原列續傳。');}
-      if(root.YUSHIN_V2_RECOVERY_EMULATOR===true)invalidateWarehouseStockCache(result.productKey,result.warehouseId);
+      else if(recoveryBackendEnabled()){source.allocatedQty=result.allocatedQty;errors.set(stockId,'本次進度已確認，尚有後續步驟，請沿原列續傳。');}
+      if(recoveryBackendEnabled())invalidateWarehouseStockCache(result.productKey,result.warehouseId);
       invalidateProcurementDemandQueue();markMainPageDirty('orders.po','orders.list','admin');
       try{await refreshAffectedOrderCaches(result.affectedOrderIds||[]);}catch(_){if(identity()===who&&ticket===generation)showActionFeedback('庫存分配進度已確認，但畫面更新失敗；請重新開啟倉庫及訂單頁。','warning');}
       return result;
@@ -136,7 +151,7 @@
     if(loading)return loading;const ticket=generation;
     loading=(async()=>{
       try{
-        if(root.YUSHIN_V2_RECOVERY_EMULATOR===true){
+        if(recoveryBackendEnabled()){
           const page=await listV2Recovery(more?cursor||'':'');guard(who)();if(ticket!==generation)return;
           errors.delete('load');const next=page.rows.map(row=>({...row,id:row.movementId}));
           rows=more?[...rows,...next.filter(s=>!rows.some(r=>r.id===s.id))]:next;
@@ -159,7 +174,7 @@
   };
   root.onFreeStockReleased=function(ids,uid,role){
     if(!allowed()||currentUser?.uid!==uid||currentUserRole!==role)return;
-    if(root.YUSHIN_V2_RECOVERY_EMULATOR===true){root.loadFreeStockRecovery(false,false);return;}
+    if(recoveryBackendEnabled()){root.loadFreeStockRecovery(false,false);return;}
     if(productionPage()){root.loadFreeStockRecovery(false,false);return;}
     for(const id of ids)scheduled.add(id);
     if(timer!==null)return;const who=identity(),ticket=generation;

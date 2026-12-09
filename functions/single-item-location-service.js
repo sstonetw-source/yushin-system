@@ -812,7 +812,8 @@ async function advanceReleasedV2FreeStock(db,uid,input,productionPurpose=''){
   const isV2Receipt=event.type==='receipt'&&event.sourceType==='SUPPLY_ORDER'
    &&typeof event.receiptId==='string'&&event.receiptId.length>0;
   const isMainTransfer=event.type==='warehouse_transfer_in'&&event.sourceType==='WAREHOUSE_TRANSFER';
-  if(db.projectId==='yu-shing-company'&&(productionPurpose!=='MAIN_TRANSFER'||!isMainTransfer))
+  if(db.projectId==='yu-shing-company'&&!((productionPurpose==='MAIN_TRANSFER'&&isMainTransfer)
+    ||(productionPurpose==='CANCELLED_ORDER_RELEASE'&&event.v2FreeStockSource==='CANCELLED_ORDER_RELEASE')))
    reject('正式主倉調撥分配不可接手其他庫存釋放來源');
   if(!isV2Receipt&&!isMainTransfer&&!['CANCELLED_ORDER_RELEASE','CLOSED_CUSTOMER_RETURN'].includes(event.v2FreeStockSource))
    reject('這筆 movement 不會釋放可分配的 v2 自由實貨');
@@ -910,8 +911,9 @@ function releasedV2FreeStockRunId(movementId){
 
 // Read adapter for the original logistics recovery panel. Scan at most 20
 // durable cancellation sources; completed checkpoints still advance the cursor.
-async function listReleasedV2FreeStock(db,uid,input){
- if(!process.env.FIRESTORE_EMULATOR_HOST||db.projectId!=='demo-yushin')
+async function listReleasedV2FreeStock(db,uid,input,productionPurpose=''){
+ if(!(process.env.FIRESTORE_EMULATOR_HOST&&db.projectId==='demo-yushin')
+  &&!(productionPurpose==='CANCELLED_ORDER_RELEASE'&&allowFreeStockAllocationDatabase(db,process.env,productionPurpose)))
   reject('來源庫存釋放清單僅允許 demo-yushin Emulator');
  ident(uid,'登入者');
  if(!input||typeof input!=='object'||Array.isArray(input)||Object.keys(input).some(k=>k!=='afterId'))
@@ -955,10 +957,10 @@ async function listReleasedV2FreeStock(db,uid,input){
  });
 }
 
-async function resumeReleasedV2FreeStock(db,uid,input){
+async function resumeReleasedV2FreeStock(db,uid,input,productionPurpose=''){
  if(!input||typeof input!=='object'||Array.isArray(input)||Object.keys(input).some(k=>k!=='movementId'))
   reject('釋放來源續傳請求含未授權欄位','invalid-argument');
- return drainReleasedV2FreeStock(db,uid,{movementId:input.movementId,maxSteps:5});
+ return drainReleasedV2FreeStock(db,uid,{movementId:input.movementId,maxSteps:5},productionPurpose);
 }
 
 
@@ -987,14 +989,14 @@ async function drainReleasedV2FreeStock(db,uid,input,productionPurpose=''){
 // Never throw an allocation failure as a failed cancellation/return. The
 // source mutation is already committed; return an explicit durable list of
 // movements that the authorized operator must resume with the same IDs.
-async function continueCommittedV2FreeStock(db,uid,movementIds,maxSteps=5){
+async function continueCommittedV2FreeStock(db,uid,movementIds,maxSteps=5,productionPurpose=''){
  if(!Array.isArray(movementIds)||movementIds.length>2
     ||movementIds.some(id=>typeof id!=='string'||!id))
   reject('已提交來源憑證不正確','invalid-argument');
  const results=[];
  for(const movementId of movementIds){
   try{
-   const allocation=await drainReleasedV2FreeStock(db,uid,{movementId,maxSteps});
+   const allocation=await drainReleasedV2FreeStock(db,uid,{movementId,maxSteps},productionPurpose);
    results.push({movementId,status:allocation.status,recoveryPending:allocation.recoveryPending,
     allocatedQty:allocation.allocatedQty,stepsAttempted:allocation.stepsAttempted});
   }catch(error){
