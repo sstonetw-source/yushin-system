@@ -13,6 +13,8 @@ function allowFreeStockAllocationDatabase(db,env=process.env,purpose=''){
   // A production main-transfer flag must NEVER open the generic cancellation,
   // receipt or return allocation entrypoints. Only the trusted main-transfer
   // callable can pass this server-side purpose through its verified source.
+  ||purpose==='CANCELLED_ORDER_RELEASE'&&db.projectId==='yu-shing-company'
+   &&allowProductionTransaction('FREE_STOCK_RECOVERY',env)
   ||purpose==='MAIN_TRANSFER'&&db.projectId==='yu-shing-company'
    &&allowProductionTransaction('MAIN_TRANSFER_ALLOCATION',env);
 }

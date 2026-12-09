@@ -2536,3 +2536,44 @@ test('whole-order cancellation releases reuse the original durable free-stock re
  const movement=(await db.collection('inventoryMovements').where('sourceId','==',x.orderId).where('type','==','release').get()).docs[0];
  await movement.ref.update({itemId:'UNKNOWN'});await assert.rejects(advanceReleasedV2FreeStock(db,adminUid,{movementId:movement.id}),/原始交易憑證/);
 });
+
+test('production cancellation recovery adapter preserves original source across concurrent operators and lost replies in isolated Firestore',async()=>{
+ const source=await readyLifecycle('production-recovery',{role:'admin'});
+ const older=await autoFreeTarget(source,'old-production',4,'2026-09-01');
+ const newer=await autoFreeTarget(source,'new-production',5,'2026-09-02');
+ await seedLifecycleDemand(older);await seedLifecycleDemand(newer);
+ await source.lifecycle('cancelled','production_recovery_cancel_1234');
+ const movementId='single-v2-life-production_recovery_cancel_1234-V2-B';
+ const other=source.uid+'-warehouse';
+ await db.collection('users').doc(other).set({active:true,role:'warehouse'});
+ // All storage remains on the initialized demo Emulator. The facade exercises
+ // the production boundary without connecting an Admin client to production.
+ const facade={projectId:'yu-shing-company',databaseId:'(default)',
+  collection:db.collection.bind(db),runTransaction:db.runTransaction.bind(db)};
+ const keys=['GCLOUD_PROJECT','GCP_PROJECT','GOOGLE_CLOUD_PROJECT','FIREBASE_CONFIG','FUNCTIONS_EMULATOR',
+  'FIRESTORE_EMULATOR_HOST','FIREBASE_AUTH_EMULATOR_HOST','ENABLE_PRODUCTION_FREE_STOCK_RECOVERY_BACKEND'];
+ const saved=Object.fromEntries(keys.map(k=>[k,process.env[k]]));
+ class HttpsError extends Error {constructor(code,message){super(message);this.code=code;}}
+ try{
+  for(const key of keys)delete process.env[key];
+  process.env.GCLOUD_PROJECT='yu-shing-company';process.env.ENABLE_PRODUCTION_FREE_STOCK_RECOVERY_BACKEND='true';
+  const {createFreeStockRecoveryCallables}=require('../functions/free-stock-recovery-callable');
+  const api=createFreeStockRecoveryCallables({onCall:(_,fn)=>fn,HttpsError,getDatabase:()=>facade});
+  const call=uid=>api.resumeV2FreeStockRecovery({auth:{uid},data:{movementId}});
+  await Promise.all([call(source.uid),call(other)]);
+  // Discard the first replies and retry the exact source from either operator.
+  const before=await snapshot(newer);
+  const replay=await call(other);
+  assert.equal(replay.status,'completed');assert.equal(replay.allocatedQty,6);
+  assert.deepEqual(await snapshot(newer),before);
+  const company=await source.read('inventory',source.productKey);
+  const a=await source.read('warehouseStocks','V2-A__'+source.productKey);
+  const b=await source.read('warehouseStocks','V2-B__'+source.productKey);
+  assert.equal(company.reserved,a.reserved+b.reserved);
+  assert.equal(company.onHand,a.onHand+b.onHand);
+  await db.collection('users').doc(other).update({role:'sales'});
+  await assert.rejects(call(other),{code:'permission-denied'});
+ }finally{
+  for(const key of keys){if(saved[key]===undefined)delete process.env[key];else process.env[key]=saved[key];}
+ }
+});
