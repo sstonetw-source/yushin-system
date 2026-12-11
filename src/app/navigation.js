@@ -111,6 +111,7 @@ window.addEventListener('pageshow', event => {
 let sessionDataGeneration = 0;
 let adminPreviewReturnState = null;
 function resetSessionData() {
+    resetSalesFormMemory();
     sessionDataGeneration++;
     adminPreviewReturnState = null;
     window.resetCustomerReturnReceiptView?.();

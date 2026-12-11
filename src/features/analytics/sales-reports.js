@@ -247,6 +247,7 @@ function cacheProductLookupItem(item) {
 
 async function findProductsByCode(value, options = {}) {
     const normalized = normalizeItemCodeLoose(value);
+    const generation = globalThis.captureSalesFormEdits?.([]);
     if (!normalized) return [];
     if (productCodeMatchCache.has(normalized)) return productCodeMatchCache.get(normalized);
     try {
@@ -257,6 +258,7 @@ async function findProductsByCode(value, options = {}) {
             let query = db.collection('products').where('normalizedPartNo', '==', normalized).limit(50);
             if (cursor) query = query.startAfter(cursor);
             const snapshot = await firestoreReadWithTimeout(query.get(), '產品主檔貨號查詢');
+            if (generation && !generation.current()) return [];
             active.push(...snapshot.docs.map(productMasterDocToPriceItem)
                 .filter(item => item.status !== 'INACTIVE' && item.active !== false));
             if (snapshot.size < 50) break;
@@ -290,15 +292,15 @@ async function findProductByCode(value, preferredBrand = '') {
     return selectProductCodeMatch(await findProductsByCode(value), preferredBrand);
 }
 
-function applyQuoteProductMatch(row, match) {
+function applyQuoteProductMatch(row, match, edits = {}) {
     if (!row || !match) return false;
 
     const codeInput = row.querySelector('.item-model');
     const lookupBrand = productLookupBrand(codeInput, quoteRowBrandValue(row));
     codeInput.dataset.matchedProductCode = normalizeItemCodeLoose(match.model || codeInput.value);
     if (!lookupBrand) codeInput.dataset.autofillBrand = normalizeBrandLookupKey(resolveBrandName(match.brand || ''));
-    row.querySelector('.item-en').value = match.nameEn || '';
-    row.querySelector('.item-cn').value = match.nameCn || '';
+    if (!edits['.item-en']) row.querySelector('.item-en').value = match.nameEn || '';
+    if (!edits['.item-cn']) row.querySelector('.item-cn').value = match.nameCn || '';
     row.querySelector('.item-model').value = match.model || row.querySelector('.item-model').value || '';
 
     const brandSelect = row.querySelector('.item-brand');
@@ -312,10 +314,15 @@ function applyQuoteProductMatch(row, match) {
     row.querySelector('.item-product-id').value = match.productId || stableProductId(match);
     const brandIdInput = row.querySelector('.item-brand-id');
     if (brandIdInput) brandIdInput.value = match.brandId || brandIdForName(match.brand || '');
-    row.querySelector('.item-spec').value = match.spec || match.specification || '';
+    if (!edits['.item-spec']) row.querySelector('.item-spec').value = match.spec || match.specification || '';
 
     const priceInput = row.querySelector('.inc-price');
-    if (priceInput && match.price !== undefined && match.price !== null && String(match.price).trim() !== '') {
+    for (const [selector, value] of [['.item-unit', match.unit], ['.item-origin', match.origin], ['.item-lead-time', match.leadTime]]) {
+        const field = row.querySelector(selector);
+        if (field && !edits[selector]) field.value = value || '';
+    }
+    if (edits['.inc-price']) calculateTotals();
+    else if (priceInput && match.price !== undefined && match.price !== null && String(match.price).trim() !== '') {
         priceInput.value = match.price;
         onIncPriceChange(priceInput);
     } else {
@@ -323,13 +330,15 @@ function applyQuoteProductMatch(row, match) {
         else calculateTotals();
     }
     refreshQuoteWarehouseStock(row);
+    window.showSalesFormPrices?.('quote', match, priceInput);
+    window.applySalesFormHospitalCode?.('quote', match, row);
     return true;
 }
 
 window.onItemModelInput = function(input) {
     clearTimeout(quoteProductChecks.get(input)?.timer);
     clearChangedProductDetails(input, 'quote');
-    queueProductCodeSuggestions(input.value);
+    window.clearSalesFormPrices?.(input.closest('tr')?.querySelector('.inc-price'));
     clearQuickProductButton(input);
     clearProductMatchChoices(input);
     const row = input.closest('tr');
@@ -338,7 +347,8 @@ window.onItemModelInput = function(input) {
         const field = row?.querySelector(key); if (field) field.value = '';
     });
     input.dataset.autofillStatus = input.value.trim() ? 'checking' : '';
-    const check = {};
+    const check = {scope: window.captureSalesFormEdits?.(
+        ['.item-cn','.item-en','.item-spec','.inc-price','.item-origin','.item-lead-time'], row)};
     quoteProductChecks.set(input, check);
     if (input.value.trim()) check.timer = setTimeout(() => onItemModelChange(input), 180);
 };
@@ -495,6 +505,8 @@ function productMasterDocToPriceItem(doc) {
         serviceKind: data.serviceKind || '',
         spec: data.specification || data.spec || '',
         unit: data.unit || data.uom || '',
+        origin: data.origin || data.countryOfOrigin || '',
+        leadTime: data.leadTime || '',
         price: priceListActive ? (data.listPrice ?? data.price ?? 0) : 0,
         priceListActive,
         supplier: data.supplier || '',

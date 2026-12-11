@@ -5519,3 +5519,31 @@ button.sales-stat-card:disabled { cursor:wait; opacity:.65; }
         vertical-align:middle;
     }
 }
+
+/* Sales entry suggestions remain in the form flow on touch screens. */
+.sales-form-picker, .sales-form-prices, .sales-form-draft {
+    display: flex;
+    flex-wrap: wrap;
+    gap: .35rem;
+    margin-block: .35rem;
+    min-width: 0;
+}
+.sales-form-picker[hidden], .sales-form-draft[hidden] { display: none; }
+.sales-form-picker { max-height: 11rem; overflow-y: auto; overscroll-behavior: contain; }
+.sales-form-picker button, .sales-form-prices button {
+    min-height: 2.75rem;
+    max-width: 100%;
+    width: auto;
+    text-align: start;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    padding: .3rem .5rem;
+    font-size: .8rem;
+}
+.sales-form-draft { align-items: center; padding: .6rem; }
+.quote-create-actions[inert], #printableQuote[inert] { opacity: .65; }
+#quoteTitleChoices:empty, #invoiceTitleChoices:empty { display: none; }
+#invoiceTitleChoices select, #quoteTitleChoices select { max-width: 100%; }
+
+.sales-form-customer-default { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; min-width: 0; }
+.sales-form-customer-default button { white-space: normal; }

@@ -459,25 +459,22 @@ function ensureQuoteFormInitialized() {
     quoteFormInitialized = true;
     // 表單與草稿本身不依賴完整業務名單；先顯示可操作畫面，人員選單在背景補齊。
     const draft = loadQuoteDraft();
-    if (draft) restoreQuoteDraft(draft);
-    else {
-        const savedValidDays = localStorage.getItem('quote_valid_days');
-        document.getElementById('validDays').value = savedValidDays || '90';
-        document.getElementById('discountRateInput').value = '0';
-        initDate();
-        if (!document.getElementById('quoteItems').rows.length) addQuoteRow();
-        switchCompany('yushin');
-    }
+    showQuoteDraftChoice(draft);
+    document.getElementById('validDays').value = salesFormValidDays();
+    document.getElementById('discountRateInput').value = '0';
+    initDate();
+    if (!document.getElementById('quoteItems').rows.length) addQuoteRow();
+    switchCompany(salesFormCompany());
     if (currentUserRole === 'admin' || currentUserRole === 'purchaser') {
         const generation = sessionDataGeneration;
         ensureSalesListLoaded().then(() => {
             if (generation !== sessionDataGeneration) return;
-            populateSalesDropdown(!draft);
+            populateSalesDropdown(!pendingQuoteDraftChoice);
         }).catch(err => console.warn('業務名單載入失敗：', err));
     } else {
         // 業務只能選自己；登入 profile 已含姓名、代號與電話，
         // 不為了單一選項再掃完整 users collection。
-        populateSalesDropdown(!draft);
+        populateSalesDropdown(!pendingQuoteDraftChoice);
     }
 }
 

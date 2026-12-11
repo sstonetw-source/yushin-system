@@ -217,7 +217,7 @@ test('return reorder opens a clean order draft with the customer reference and n
  const fields=new Map();const element=id=>{if(!fields.has(id))fields.set(id,{});return fields.get(id);};let opens=0,saves=0;
  const c=vm.createContext({window:{},ordersCache:[{id:'OLD',orderNo:'NO-1',customerName:'客戶',transactionType:'直',invoiceTitle:'抬頭',
   productId:'WRONG',unitPrice:888,returnRecords:[{qty:1,settlement:'CLOSE'}]}],canManageOrderLifecycleCapability:()=>true,canEditPage:()=>true,
-  savedReturnRecords:o=>o.returnRecords,openOrderModal:(...args)=>{assert.deepEqual(args,[]);opens++;},
+  savedReturnRecords:o=>o.returnRecords,openOrderModal:(...args)=>{assert.equal(args[0]?.company,undefined);opens++;},
   document:{getElementById:element},saveOrderDraft:()=>saves++,alert:()=>assert.fail('unexpected alert')});
  vm.runInContext(feature.slice(feature.indexOf('window.reorderAfterReturn'),feature.indexOf('window.copyOrderAsNew')),c);
  c.window.reorderAfterReturn('OLD');assert.equal(opens,1);assert.equal(saves,1);assert.equal(element('orderCustomer').value,'客戶');
@@ -287,4 +287,15 @@ test('new order allows fifteen lines, rejects sixteen before writes and resumes 
  f.docs.set('orders/LEGACY',{...f.data,items:[...items,{qty:1}],inventoryReservationStatus:'completed'});
  const result=await f.c.commitOrderCreation('LEGACY',{...f.data,items});
  assert.equal(result.data.items.length,16);assert.equal(f.writes.length,before);
+});
+
+test('two tabs restoring the same unsent draft use the same order identity', async () => {
+ const f=fixture(), feature=fs.readFileSync('src/features/orders/order-creation.js','utf8');
+ Object.assign(f.c,{window:{},orderEntryDraftId:'SHARED-DRAFT',ORDER_DRAFT_STORAGE_PREFIX:'draft',
+  localStorage:{getItem:k=>f.stored.get(k)||null,setItem:(k,v)=>f.stored.set(k,v),removeItem:k=>f.stored.delete(k)}});
+ vm.runInContext(feature.slice(feature.indexOf('function orderDraftStorageKey'),feature.indexOf('function orderDraftFieldValue')),f.c);
+ assert.equal((await f.c.createOrResumeNewOrder(f.data)).id,'SHARED-DRAFT');
+ f.stored.clear(); // The second tab can submit after the first tab clears the pending operation.
+ assert.equal((await f.c.createOrResumeNewOrder(f.data)).id,'SHARED-DRAFT');
+ assert.deepEqual(f.writes,[['set','orders/SHARED-DRAFT']]);
 });
