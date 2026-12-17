@@ -44,8 +44,13 @@ npx --yes firebase-tools@15 functions:delete sendPurchaseOrderEmail \
 
 不使用整包 `firebase deploy --only functions`。若唯讀確認顯示不存在，直接記錄已退役，不重複執行刪除。
 
+## 執行結果
+
+2026-12-17，Luke 已獨立核准上述唯一 B 類差異。透過已登入的正式 Firebase 控制台確認專案與地區後刪除 `sendPurchaseOrderEmail`。刪除後每頁顯示 50 項，完整清單共 42 項，沒有該端點；重新載入後總數仍為 42（刪除前 43）。重新配貨、收貨、訂單調撥及主倉調撥函式仍在。沒有重部署其他 Functions，沒有修改 Rules、Indexes、Secrets、旗標或正式資料。
+
+控制台：https://console.firebase.google.com/project/yu-shing-company/functions
+
 ## 尚未完成
 
-- 本項正式 Firebase 刪除的 B 類核准與執行證據。
-- 正式登入工作階段的庫存流程與庫存帳驗收。
-- 待檢退貨檢驗後是否轉回可用庫存的營運決策。
+- 正式庫存流程與庫存帳驗收。
+- Luke 已確認需要檢驗合格後轉回可用庫存；待檢退貨後端處理尚待補齊。

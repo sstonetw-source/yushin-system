@@ -2310,6 +2310,19 @@ for(const width of [1280,390,820])test('full site '+width+'px original multi-ite
   await page.waitForFunction(id=>warehouseMasterCache.some(w=>w.id===id)&&document.getElementById('orderWarehouse').value,x.warehouses[0]);
   await page.locator('#orderItemCode').fill(correctCode);await page.locator('#orderItemCode').blur();
   await page.waitForFunction(()=>document.getElementById('orderItemCode').dataset.productCheckStatus==='matched');
+  // Keep the actual failed checkpoint and authoritative attempt in diagnostics;
+  // a generic UI timeout alone cannot distinguish a stale SDK read from a rival worker.
+  await page.evaluate(()=>{
+   window.reorderSyncTrace=[];
+   for(const name of ['writeOrderInventorySyncState','reserveInventoryForNewOrder']){
+    const original=window[name];
+    window[name]=async function(...args){
+     const expected=JSON.parse(JSON.stringify(args));
+     try{const result=await original(...args);window.reorderSyncTrace.push({name,args:expected,result});return result;}
+     catch(error){window.reorderSyncTrace.push({name,args:expected,error:String(error.stack||error)});throw error;}
+    };
+   }
+  });
   await page.locator('#orderQty').fill('1');await page.locator('#orderUnitPrice').fill('275');
   await page.locator('#orderTransactionType').selectOption('借');
   await page.locator('#saveNewOrderBtn').click();
@@ -2339,7 +2352,7 @@ for(const width of [1280,390,820])test('full site '+width+'px original multi-ite
   console.log('Full site '+width+'px: actual CLOSE source opened a clean original reorder form; explicitly selected different product and price, one ordinary Client order and independent hold, original source/returns/stock unchanged, reload did not recreate.');
  }catch(error){
   console.log('Multi receipt '+width+'px diagnostic:',JSON.stringify(await page.evaluate(()=>({role:typeof currentUserRole==='undefined'?'none':currentUserRole,
-   feedback:document.getElementById('actionFeedback')?.textContent,rows:document.getElementById('inventoryReceivingBody')?.textContent,
+   feedback:document.getElementById('actionFeedback')?.textContent,reorderSyncTrace:window.reorderSyncTrace,rows:document.getElementById('inventoryReceivingBody')?.textContent,
    tasks:typeof receiptTaskJobs==='undefined'?[]:[...receiptTaskJobs.values()],
    purchasing:{rows:document.getElementById('purchasePendingBody')?.textContent,status:document.getElementById('poSaveStatus')?.textContent,
     items:typeof poItems==='undefined'?[]:poItems,editing:typeof poEditingId==='undefined'?null:poEditingId}}))),JSON.stringify({errors,dialogs}));throw error;

@@ -11091,7 +11091,9 @@ async function syncOrderProcurementDemandLifecycle(orderId, order, lifecycleStat
 
 async function reserveInventoryForNewOrder(orderId, order, actorUid = currentUser?.uid) {
     const orderRef=db.collection('orders').doc(orderId);
-    const snapshot=await firestoreReadWithTimeout(orderRef.get(),'讀取待同步訂單');
+    // Checkpoints must be server-confirmed. Default get() may fall back to an
+    // older cache and misidentify our just-committed attempt as a rival worker.
+    const snapshot=await firestoreReadWithTimeout(orderRef.get({source:'server'}),'讀取待同步訂單');
     if(!snapshot.exists)throw new Error('訂單已不存在，無法同步庫存。');
     const liveOrder={id:orderId,...snapshot.data()};
     const expectedAttemptId=String(order.inventoryReservationAttemptId||'');
@@ -11110,7 +11112,7 @@ async function reserveInventoryForNewOrder(orderId, order, actorUid = currentUse
     if(committed!==true)
         throw new Error('後端預留旗標可能已變更，尚無提交確認；請保留原同步識別碼核對，禁止回退舊交易。');
 
-    const latest=await firestoreReadWithTimeout(orderRef.get(),'讀取後端庫存同步結果');
+    const latest=await firestoreReadWithTimeout(orderRef.get({source:'server'}),'讀取後端庫存同步結果');
     if(!latest.exists||currentUser?.uid!==actorUid)
         throw new Error('訂單已變更，請更新後確認同步結果。');
     if(String(latest.data().inventoryReservationAttemptId||'')!==String(liveOrder.inventoryReservationAttemptId||''))
