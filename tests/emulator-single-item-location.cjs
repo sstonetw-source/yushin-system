@@ -2560,8 +2560,20 @@ test('production cancellation recovery adapter preserves original source across 
   const {createFreeStockRecoveryCallables}=require('../functions/free-stock-recovery-callable');
   const api=createFreeStockRecoveryCallables({onCall:(_,fn)=>fn,HttpsError,getDatabase:()=>facade});
   const call=uid=>api.resumeV2FreeStockRecovery({auth:{uid},data:{movementId}});
-  await Promise.all([call(source.uid),call(other)]);
-  // Discard the first replies and retry the exact source from either operator.
+  const concurrent=await Promise.allSettled([call(source.uid),call(other)]);
+  // Ownership fencing may reject the displaced worker. Both callers must
+  // settle before retrying, and only the explicit handoff conflict is allowed.
+  assert.ok(concurrent.some(result=>result.status==='fulfilled'));
+  for(const result of concurrent)if(result.status==='rejected'){
+   assert.equal(result.reason.code,'failed-precondition');
+   assert.equal(result.reason.message,'配貨批次已由其他操作人員接手，請重新讀取');
+  }
+  // A displaced worker and a lost reply both recover with the SAME source.
+  for(const uid of [source.uid,other]){
+   const recovered=await call(uid);
+   assert.equal(recovered.status,'completed');assert.equal(recovered.allocatedQty,6);
+   assert.equal(recovered.sourceMovementId,movementId);
+  }
   const before=await snapshot(newer);
   const replay=await call(other);
   assert.equal(replay.status,'completed');assert.equal(replay.allocatedQty,6);

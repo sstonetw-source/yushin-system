@@ -7,7 +7,7 @@ const vm=require('node:vm');
 const root=path.join(__dirname,'..');
 const rollout=fs.readFileSync(path.join(root,'transaction-rollout-config.js'),'utf8');
 const html=fs.readFileSync(path.join(root,'index.html'),'utf8');
-const version='20261209-recovery-candidate-1';
+const version='20261217-recovery-1';
 
 test('missing production origin leaves all new transaction flags disabled',()=>{
  const context={YUSHIN_PRODUCTION_QUICK_PURCHASE_LEGACY_BLOCKED:true,YUSHIN_PRODUCTION_QUICK_PURCHASE:true,YUSHIN_PREVIEW_QUICK_PURCHASE:true,
@@ -65,6 +65,7 @@ test('approved production transaction activation is restricted to the exact HTTP
   assert.equal(context.YUSHIN_PRODUCTION_ORDER_RESERVATION_BACKEND,true,url);
   assert.equal(context.YUSHIN_PRODUCTION_ORDER_RESERVATION_LEGACY_BLOCKED,true,url);
   assert.equal(context.YUSHIN_PRODUCTION_FORMAL_PURCHASE,true,url);
+  assert.equal(context.YUSHIN_PRODUCTION_FREE_STOCK_RECOVERY_BACKEND,true,url);
   assert.equal(context.YUSHIN_PRODUCTION_SERVICE_CASE_BACKEND,true,url);
   assert.equal(context.YUSHIN_PRODUCTION_QUICK_PURCHASE,true,url);
   assert.equal(context.YUSHIN_PRODUCTION_QUICK_PURCHASE_LEGACY_BLOCKED,true,url);
@@ -73,7 +74,7 @@ test('approved production transaction activation is restricted to the exact HTTP
   assert.equal(context.YUSHIN_PRODUCTION_QUICK_PURCHASE_LEGACY_BLOCKED,true,'reloading retains quick purchase retirement');
  }
  for(const url of ['http://sstonetw-source.github.io/yushin-system/','https://sstonetw-source.github.io:8443/yushin-system/','https://sstonetw-source.github.io/yushin-system-evil/','https://sstonetw-source.github.io/other/','https://evil.example/yushin-system/','https://sstonetw-source.github.io.evil.example/yushin-system/','https://yu-shing-company.web.app/','https://yu-shing-company.firebaseapp.com/','http://localhost:8080/yushin-system/']){
-  const context={location:new URL(url),YUSHIN_PRODUCTION_ORDER_RESERVATION_BACKEND:true,YUSHIN_PRODUCTION_ORDER_RESERVATION_LEGACY_BLOCKED:true};context.globalThis=context;
+  const context={location:new URL(url),YUSHIN_PRODUCTION_ORDER_RESERVATION_BACKEND:true,YUSHIN_PRODUCTION_ORDER_RESERVATION_LEGACY_BLOCKED:true,YUSHIN_PRODUCTION_FREE_STOCK_RECOVERY_BACKEND:true};context.globalThis=context;
   vm.runInNewContext(rollout,context);
   assert.equal(context.YUSHIN_PRODUCTION_ORDER_RESERVATION_BACKEND,false,url);
   assert.equal(context.YUSHIN_PRODUCTION_ORDER_RESERVATION_LEGACY_BLOCKED,false,url);
@@ -81,6 +82,7 @@ test('approved production transaction activation is restricted to the exact HTTP
   assert.equal(context.YUSHIN_PRODUCTION_SERVICE_CASE_BACKEND,false,url);
   assert.equal(context.YUSHIN_PRODUCTION_QUICK_PURCHASE_LEGACY_BLOCKED,false,url);
   assert.equal(context.YUSHIN_PRODUCTION_FORMAL_PURCHASE,false,url);
+  assert.equal(context.YUSHIN_PRODUCTION_FREE_STOCK_RECOVERY_BACKEND,false,url);
  }
 });
 
@@ -88,7 +90,6 @@ test('B-approved production backend gates are enabled while Preview and Emulator
  const lines=fs.readFileSync(path.join(root,'functions/.env.yu-shing-company'),'utf8').trim().split('\n');
  const flags=Object.fromEntries(lines.filter(line=>line&&!line.startsWith('#')).map(line=>line.split('=')));
  const stagedBackendGates=new Set(['LIFECYCLE','SHIPMENT','DELIVERY','RETURN'].map(kind=>'ENABLE_PRODUCTION_V3_CUSTODY_'+kind+'_BACKEND'));
- stagedBackendGates.add('ENABLE_PRODUCTION_FREE_STOCK_RECOVERY_BACKEND');
  const approvedBackendOnly=new Set([
   'ENABLE_PRODUCTION_CANCELLED_PURCHASE_BACKEND',
   'ENABLE_PRODUCTION_SUPPLY_CANCELLATION_BACKEND',
