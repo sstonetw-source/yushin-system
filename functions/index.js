@@ -1,10 +1,5 @@
 const {onCall,HttpsError}=require('firebase-functions/v2/https');
 
-// Supplier email delivery was removed; retain a rejecting endpoint for old clients.
-exports.sendPurchaseOrderEmail=onCall({region:'asia-east1'},()=>{
-  throw new HttpsError('failed-precondition','供應商 email 功能已取消。');
-});
-
 // Staged, explicitly gated migration of two-warehouse grouped reservations.
 // Default is disabled in deployed Functions until Preview integration is accepted.
 const {getApps,initializeApp}=require('firebase-admin/app');
