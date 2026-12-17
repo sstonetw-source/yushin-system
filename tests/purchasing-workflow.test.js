@@ -2029,7 +2029,7 @@ test('supplier master cannot be disabled while active mappings still reference i
 });
 
 test('purchase order snapshots supplier identity and email onto PO and supply records', () => {
-    const start=app.indexOf('const supplierContact = supplierForVendorName\(vendorName\);');
+    const start=app.indexOf('const supplierContact=masterPlan?.supplier||supplierForVendorName(vendorName);');
     const end=app.indexOf('poRecord.searchTokens=purchaseOrderSearchTokens',start);
     const source=app.slice(start,end);
     assert.match(source,/const supplierSnapshot=globalThis\.YushinSupplier\.snapshotForPurchaseOrder/);

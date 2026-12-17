@@ -2589,3 +2589,47 @@ test('production cancellation recovery adapter preserves original source across 
   for(const key of keys){if(saved[key]===undefined)delete process.env[key];else process.env[key]=saved[key];}
  }
 });
+
+test('direct PO master creation is atomic, concurrent-safe and recoverable with the original PO number',async()=>{
+ const vm=require('node:vm'),fs=require('node:fs');
+ const productId='direct-po-master-product',supplierId='direct-po-master-supplier';
+ const product={productId,brandName:'Omics',manufacturerPartNo:'IB3012',normalizedPartNo:'ib3012',
+  productName:'PBS',productType:'Goods',active:true,status:'TEMPORARY',createdBy:'buyer'};
+ const supplier={supplierId,supplierName:'Direct PO supplier',active:true};
+ const context=uid=>{
+  let fail=false,lost=false;
+  const c=vm.createContext({db,currentUser:{uid},currentUserRole:'purchaser',
+   normalizeBrandLookupKey:v=>String(v).toLowerCase(),normalizeItemCodeLoose:v=>String(v).toLowerCase(),resolveBrandName:v=>v,
+   canCreatePurchaseOrderCapability:()=>c.currentUserRole==='purchaser',canAccessPage:()=>true,
+   runRoleTransaction:async fn=>{
+    const result=await db.runTransaction(async tx=>fn({get:ref=>tx.get(ref),set:(ref,value)=>{
+     if(fail&&ref.path.startsWith('purchaseOrders/'))throw Error('late draft failure');
+     tx.set(ref,value);
+    }}));
+    if(lost){lost=false;throw Error('reply lost');}return result;
+   }});
+  vm.runInContext(fs.readFileSync('src/services/formal-purchase-order.js','utf8'),c);
+  const save=poNo=>c.saveFormalPurchaseDocument({poNo,vendorName:supplier.supplierName,
+   items:[{productId,qty:10,unitPrice:1220,warehouseId:'V2-A'}]},
+   {masterPlan:{entries:[{collection:'products',id:productId,record:product,createIfMissing:true},
+    {collection:'suppliers',id:supplierId,record:supplier,createIfMissing:true}]}});
+  return {c,save,fail:v=>fail=v,lost:v=>lost=v};
+ };
+ const a=context('master-buyer-a'),b=context('master-buyer-b');
+ a.fail(true);await assert.rejects(a.save('direct-po-master-failed'),/late draft failure/);
+ for(const [name,id] of [['products',productId],['suppliers',supplierId],['purchaseOrders','direct-po-master-failed']])
+  assert.equal((await db.collection(name).doc(id).get()).exists,false);
+ a.fail(false);
+ const [first,second]=await Promise.all([a.save('direct-po-master-A'),b.save('direct-po-master-B')]);
+ assert.equal(first.status,'DRAFT');assert.equal(second.items[0].productId,productId);
+ assert.deepEqual((await db.collection('products').doc(productId).get()).data(),product);
+ const before=(await db.collection('purchaseOrders').doc('direct-po-master-A').get()).data();
+ a.lost(true);await assert.rejects(a.save('direct-po-master-A'),/reply lost/);
+ await a.save('direct-po-master-A');
+ assert.deepEqual((await db.collection('purchaseOrders').doc('direct-po-master-A').get()).data(),before);
+ assert.equal((await db.collection('supplyOrders').where('purchaseDocumentId','==','direct-po-master-A').get()).size,0);
+ a.c.currentUserRole='sales';await assert.rejects(a.save('direct-po-master-forbidden'),/採購權限/);
+ await db.collection('products').doc(productId).update({active:false});
+ await assert.rejects(b.save('direct-po-master-disabled'),/主檔已變更/);
+ assert.equal((await db.collection('purchaseOrders').doc('direct-po-master-disabled').get()).exists,false);
+});

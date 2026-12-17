@@ -16996,7 +16996,63 @@ function formalPurchaseDocumentIntent(record) {
         ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])])) : value;
     return JSON.stringify(canonical(Object.fromEntries(Object.entries(record).filter(([key]) => !ignored.has(key)))));
 }
-async function saveFormalPurchaseDocument(record, {actorUid=currentUser?.uid,actorRole=currentUserRole,expectedRevision=0}={}) {
+// New masters belong to the same commit as the draft PO. No stock or cost is
+// written here; confirmation still goes through the formal purchase backend.
+function directPurchaseMasterIdentity(kind, record) {
+    if(kind==='products')return JSON.stringify([
+        normalizeBrandLookupKey(resolveBrandName(record.brandName||record.brand||'')),
+        normalizeItemCodeLoose(record.manufacturerPartNo||record.model||'')
+    ]);
+    return String(record.supplierName||'').normalize('NFKC').replace(/\s+/g,' ').trim().toLocaleLowerCase();
+}
+async function prepareDirectPurchaseMasters(items, vendorName, check) {
+    check();
+    // Include inactive and legacy-ID masters, and propagate read errors.
+    // The regular UI cache hides inactive rows and tolerates failed refreshes.
+    const suppliers=await readCollectionInBatches('suppliers');
+    check();
+    const entries=new Map(),now=new Date().toISOString();
+    const supplierKey=directPurchaseMasterIdentity('suppliers',{supplierName:vendorName});
+    const matches=suppliers.filter(row=>[row.supplierName,row.purchaseHeaderName].some(name=>
+        directPurchaseMasterIdentity('suppliers',{supplierName:name})===supplierKey));
+    if(matches.length>1)throw Error('供應商名稱對應多筆主檔，請先核對主檔。');
+    const supplier=matches[0]||null;
+    if(supplier?.active===false)throw Error('供應商已停用，請先由主檔管理人員確認。');
+    const supplierId=supplier?.id||supplier?.supplierId||stableMasterId('sup',vendorName);
+    if(!supplier&&!/[a-z0-9\u4e00-\u9fff]/i.test(vendorName.normalize('NFKC')))
+        throw Error('供應商名稱須包含有效文字。');
+    const supplierRecord=supplier||{supplierId,supplierName:vendorName,purchaseHeaderName:vendorName,
+        email:'',leadTimeDays:0,active:true,createdAt:now,updatedAt:now,createdBy:currentUser.uid};
+    entries.set('suppliers/'+supplierId,{collection:'suppliers',id:supplierId,record:supplierRecord,createIfMissing:!supplier});
+    const resolved=[];
+    for(const item of items){
+        check();
+        const brand=resolveBrandName(item.brand),code=String(item.itemCode).trim();
+        let found;
+        if(item.productId){
+            found=await firestoreReadWithTimeout(db.collection('products').doc(item.productId).get(),'採購產品主檔');
+            if(!found.exists)throw Error('原產品主檔已不存在，請重新查詢貨號。');
+        }else found=await findDuplicateProductMaster(brand,code);
+        check();
+        const productId=found?.id||stableProductId({brand,model:normalizeItemCodeLoose(code)});
+        const product=found?.data()||{productId,brandId:brandIdForName(brand),brandName:brand,
+            manufacturerPartNo:code,normalizedPartNo:normalizeItemCodeLoose(code),productName:String(item.itemName).trim(),
+            nameEn:'',specification:'',productLine:'',productLineId:'',productType:'Goods',category:'',
+            listPrice:0,status:'TEMPORARY',active:true,source:'QUICK_CREATE',
+            createdAt:now,updatedAt:now,createdBy:currentUser.uid,updatedBy:currentUser.uid};
+        const identity=directPurchaseMasterIdentity('products',{brandName:brand,manufacturerPartNo:code});
+        if(directPurchaseMasterIdentity('products',product)!==identity)
+            throw Error('庫存採購的每個品項都必須對應產品主檔，請核對廠牌與貨號。');
+        if(product.active===false||product.status==='INACTIVE'||String(product.productType||product.type||'').toUpperCase()==='SERVICE')
+            throw Error('產品主檔已停用或為服務型，不能直接採購入庫。');
+        const key='products/'+productId,prior=entries.get(key);
+        if(prior&&prior.record.productName!==product.productName)throw Error('相同廠牌與貨號填入不同品名，請先核對。');
+        entries.set(key,{collection:'products',id:productId,record:product,createIfMissing:!found});
+        resolved.push({...item,productId,brand,brandId:product.brandId||brandIdForName(brand)});
+    }
+    return {items:resolved,supplier:{...supplierRecord,id:supplierId,supplierId},entries:[...entries.values()]};
+}
+async function saveFormalPurchaseDocument(record, {actorUid=currentUser?.uid,actorRole=currentUserRole,expectedRevision=0,masterPlan=null}={}) {
     const check = () => {
         if (!actorUid || actorUid!==currentUser?.uid || actorRole!==currentUserRole
             || !canCreatePurchaseOrderCapability() || !canAccessPage('orders.po'))
@@ -17015,6 +17071,23 @@ async function saveFormalPurchaseDocument(record, {actorUid=currentUser?.uid,act
     await runRoleTransaction(async tx=>{
         check();
         const ref=db.collection('purchaseOrders').doc(record.poNo),snapshot=await tx.get(ref);
+        const masterWrites=[];
+        for(const entry of masterPlan?.entries||[]){
+            if(!['products','suppliers'].includes(entry.collection)||!entry.id||entry.id.includes('/'))throw Error('採購主檔識別不正確。');
+            const masterRef=db.collection(entry.collection).doc(entry.id),prior=await tx.get(masterRef);
+            if(prior.exists){
+                const live=prior.data();
+                if(live.active===false||live.status==='INACTIVE'
+                    ||(entry.collection==='products'&&String(live.productType||live.type||'').toUpperCase()==='SERVICE')
+                    ||directPurchaseMasterIdentity(entry.collection,live)!==directPurchaseMasterIdentity(entry.collection,entry.record))
+                    throw Error('採購主檔已變更、停用或識別衝突，請重新核對。');
+                entry.savedRecord=live;
+            }else{
+                if(!entry.createIfMissing)throw Error('既有採購主檔已不存在，請重新核對。');
+                masterWrites.push({ref:masterRef,record:entry.record});
+                entry.savedRecord=entry.record;
+            }
+        }
         check();
         if (snapshot.exists) {
             saved=snapshot.data();
@@ -17026,8 +17099,10 @@ async function saveFormalPurchaseDocument(record, {actorUid=currentUser?.uid,act
                 || expectedRevision!==(saved.documentRevision||1))
                 throw Error('這個單號已有不同內容，請重新載入原文件後再編輯。');
             saved={...record,createdAt:saved.createdAt,documentRevision:expectedRevision+1,updatedAt:new Date().toISOString()};
+            for(const master of masterWrites)tx.set(master.ref,master.record);
             tx.set(ref,saved);return;
         }
+        for(const master of masterWrites)tx.set(master.ref,master.record);
         saved=record;tx.set(ref,record);
     });
     check();return {id:saved.poNo,...saved};
@@ -18841,7 +18916,7 @@ window.onDirectPoCodeChange = async function(idx, value) {
         updatePoSaveStatus('此貨號對應多筆商品，請在品名欄選擇正確廠牌與商品。');
         return;
     }
-    if(!match)updatePoSaveStatus('找不到有效商品，請核對貨號與廠牌。',true);
+    if(!match)updatePoSaveStatus('新產品請填寫廠牌、品名與進貨單價，儲存採購文件時會一併建立主檔。');
     if (!poItems[idx] || String(poItems[idx].itemCode || '').trim() !== requestedCode) return;
     try {await applyDirectPoProduct(idx,requestedCode,match);}
     catch(error){updatePoSaveStatus('商品成本讀取失敗，請以原貨號重試：'+error.message,true);}
@@ -18892,6 +18967,10 @@ window.updateDirectPoText = function(idx, field, value) {
     poItems[idx][field] = field === 'brand' ? resolveBrandName(value) : String(value || '').trim();
     if (field === 'brand') {
         poItems[idx].brandId = brandIdForName(poItems[idx].brand);
+        if (!poItems[idx].productId) {
+            poAllItems=poItems;
+            return;
+        }
         if (poItems[idx].itemCode) {
             onDirectPoCodeChange(idx, poItems[idx].itemCode);
             return;
@@ -19520,21 +19599,6 @@ window.printPurchaseOrder = async function({download=true} = {}) {
     if(poDirectStockMode&&poItems.some(item=>(item.fulfillmentType||'WAREHOUSE')!=='DIRECT_SHIP'&&!warehouseMasterCache.some(warehouse=>warehouse.id===item.warehouseId&&warehouse.active!==false&&!warehouse.systemCustody&&warehouse.warehouseType!=='CUSTODY'&&!warehouse.id.startsWith('custody-')))){
         updatePoSaveStatus('入庫倉庫無效，請重新選擇有效的實體倉庫。',true);return;
     }
-    if (poDirectStockMode) {
-        const unmatchedStockItems = poItems.filter(item => {
-            const productId = String(item.productId || '').trim();
-            const match = priceList.find(product=>String(product.productId||stableProductId(product))===productId&&product.active!==false&&product.status!=='INACTIVE');
-            if (!productId || !match) return true;
-            const matchedProductId = String(match.productId || stableProductId(match) || '').trim();
-            return matchedProductId !== productId
-                || normalizeItemCode(match.model||'')!==normalizeItemCode(item.itemCode||'')
-                || normalizeBrandLookupKey(match.brand || '') !== normalizeBrandLookupKey(item.brand || '');
-        });
-        if (unmatchedStockItems.length) {
-            alert('庫存採購的每個品項都必須對應產品主檔。請重新選擇有效貨號後再建立採購單。');
-            return;
-        }
-    }
     if (poItems.some(item => (item.fulfillmentType || 'WAREHOUSE') !== 'DIRECT_SHIP' && !String(item.warehouseId || defaultWarehouse()?.id || '').trim())) {
         alert('入庫品項必須有倉庫，請先在倉庫管理建立預設倉庫。');
         return;
@@ -19566,8 +19630,24 @@ window.printPurchaseOrder = async function({download=true} = {}) {
         return;
     }
     const orderIds = [...new Set(poItems.map(item => item.orderId).filter(Boolean))];
-    const supplierContact = supplierForVendorName(vendorName);
-    if(poDirectStockMode&&(!supplierContact||supplierContact.active===false)){updatePoSaveStatus('供應商無效，請從有效供應商主檔選擇。',true);return;}
+    const generation=poDirectStockOpenGeneration;
+    const checkMasterSession=()=>{
+        if(currentUser?.uid!==actorUid||currentUserRole!==actorRole||generation!==poDirectStockOpenGeneration
+            ||!canCreatePurchaseOrderCapability()||!canAccessPage('orders.po'))throw Error('登入身分或採購權限已變更。');
+    };
+    let masterPlan=null;
+    if(poDirectStockMode){
+        poSaveInProgress=true;updatePoSaveButton();
+        try {
+            const input=JSON.stringify(poItems);
+            masterPlan=await prepareDirectPurchaseMasters(JSON.parse(input),vendorName,checkMasterSession);
+            if(JSON.stringify(poItems)!==input||document.getElementById('poVendorName').value.trim()!==vendorName)
+                throw Error('採購內容已變更，請核對後重新儲存。');
+        }
+        catch(error){updatePoSaveStatus(error.message,true);return;}
+        finally {poSaveInProgress=false;updatePoSaveButton();}
+    }
+    const supplierContact=masterPlan?.supplier||supplierForVendorName(vendorName);
     if (!globalThis.YushinSupplier?.snapshotForPurchaseOrder) {
         throw new Error('Supplier core 未載入，無法建立供應商快照。');
     }
@@ -19581,7 +19661,7 @@ window.printPurchaseOrder = async function({download=true} = {}) {
     const expectedDateSource=expectedDateInput?.dataset.expectedDateSource
         || (expectedDate ? 'manual' : '');
     const scheduledPoItems=poItemsWithScheduleDates(
-        poItems,
+        masterPlan?.items||poItems,
         supplierSnapshot.supplierId||'',
         poDate,
         expectedDate,
@@ -19619,12 +19699,21 @@ window.printPurchaseOrder = async function({download=true} = {}) {
         button.innerText = '同步雲端中…';
     }
     updatePoSaveStatus('正在同步採購單到雲端…');
-    const generation=poDirectStockOpenGeneration;
     let saved=false;
     try {
-        const documentRecord=await saveFormalPurchaseDocument(poRecord,{actorUid,actorRole,expectedRevision:originalDraft?.documentRevision|| (originalDraft?1:0)});
+        const documentRecord=await saveFormalPurchaseDocument(poRecord,{actorUid,actorRole,expectedRevision:originalDraft?.documentRevision|| (originalDraft?1:0),masterPlan});
         saved=true;
         if(currentUser?.uid!==actorUid || currentUserRole!==actorRole || generation!==poDirectStockOpenGeneration)return;
+        for(const entry of masterPlan?.entries||[]){
+            if(entry.collection==='products'){
+                syncSavedProductMaster(entry.id,entry.savedRecord);
+                productCodeMatchCache.delete(normalizeItemCodeLoose(entry.savedRecord.manufacturerPartNo));
+            }else{
+                supplierMasterCache=supplierMasterCache.filter(s=>(s.id||s.supplierId)!==entry.id);
+                supplierMasterCache.push({...entry.savedRecord,id:entry.id});
+            }
+        }
+        if(masterPlan)refreshPriceDatalists();
         cachePurchaseOrderDocument(documentRecord);
         poEditingId=documentRecord.id;poIncomingSyncPending=false;
         document.getElementById('poVendorName').value=documentRecord.vendorName;

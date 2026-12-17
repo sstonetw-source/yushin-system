@@ -6,7 +6,63 @@ function formalPurchaseDocumentIntent(record) {
         ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])])) : value;
     return JSON.stringify(canonical(Object.fromEntries(Object.entries(record).filter(([key]) => !ignored.has(key)))));
 }
-async function saveFormalPurchaseDocument(record, {actorUid=currentUser?.uid,actorRole=currentUserRole,expectedRevision=0}={}) {
+// New masters belong to the same commit as the draft PO. No stock or cost is
+// written here; confirmation still goes through the formal purchase backend.
+function directPurchaseMasterIdentity(kind, record) {
+    if(kind==='products')return JSON.stringify([
+        normalizeBrandLookupKey(resolveBrandName(record.brandName||record.brand||'')),
+        normalizeItemCodeLoose(record.manufacturerPartNo||record.model||'')
+    ]);
+    return String(record.supplierName||'').normalize('NFKC').replace(/\s+/g,' ').trim().toLocaleLowerCase();
+}
+async function prepareDirectPurchaseMasters(items, vendorName, check) {
+    check();
+    // Include inactive and legacy-ID masters, and propagate read errors.
+    // The regular UI cache hides inactive rows and tolerates failed refreshes.
+    const suppliers=await readCollectionInBatches('suppliers');
+    check();
+    const entries=new Map(),now=new Date().toISOString();
+    const supplierKey=directPurchaseMasterIdentity('suppliers',{supplierName:vendorName});
+    const matches=suppliers.filter(row=>[row.supplierName,row.purchaseHeaderName].some(name=>
+        directPurchaseMasterIdentity('suppliers',{supplierName:name})===supplierKey));
+    if(matches.length>1)throw Error('供應商名稱對應多筆主檔，請先核對主檔。');
+    const supplier=matches[0]||null;
+    if(supplier?.active===false)throw Error('供應商已停用，請先由主檔管理人員確認。');
+    const supplierId=supplier?.id||supplier?.supplierId||stableMasterId('sup',vendorName);
+    if(!supplier&&!/[a-z0-9\u4e00-\u9fff]/i.test(vendorName.normalize('NFKC')))
+        throw Error('供應商名稱須包含有效文字。');
+    const supplierRecord=supplier||{supplierId,supplierName:vendorName,purchaseHeaderName:vendorName,
+        email:'',leadTimeDays:0,active:true,createdAt:now,updatedAt:now,createdBy:currentUser.uid};
+    entries.set('suppliers/'+supplierId,{collection:'suppliers',id:supplierId,record:supplierRecord,createIfMissing:!supplier});
+    const resolved=[];
+    for(const item of items){
+        check();
+        const brand=resolveBrandName(item.brand),code=String(item.itemCode).trim();
+        let found;
+        if(item.productId){
+            found=await firestoreReadWithTimeout(db.collection('products').doc(item.productId).get(),'採購產品主檔');
+            if(!found.exists)throw Error('原產品主檔已不存在，請重新查詢貨號。');
+        }else found=await findDuplicateProductMaster(brand,code);
+        check();
+        const productId=found?.id||stableProductId({brand,model:normalizeItemCodeLoose(code)});
+        const product=found?.data()||{productId,brandId:brandIdForName(brand),brandName:brand,
+            manufacturerPartNo:code,normalizedPartNo:normalizeItemCodeLoose(code),productName:String(item.itemName).trim(),
+            nameEn:'',specification:'',productLine:'',productLineId:'',productType:'Goods',category:'',
+            listPrice:0,status:'TEMPORARY',active:true,source:'QUICK_CREATE',
+            createdAt:now,updatedAt:now,createdBy:currentUser.uid,updatedBy:currentUser.uid};
+        const identity=directPurchaseMasterIdentity('products',{brandName:brand,manufacturerPartNo:code});
+        if(directPurchaseMasterIdentity('products',product)!==identity)
+            throw Error('庫存採購的每個品項都必須對應產品主檔，請核對廠牌與貨號。');
+        if(product.active===false||product.status==='INACTIVE'||String(product.productType||product.type||'').toUpperCase()==='SERVICE')
+            throw Error('產品主檔已停用或為服務型，不能直接採購入庫。');
+        const key='products/'+productId,prior=entries.get(key);
+        if(prior&&prior.record.productName!==product.productName)throw Error('相同廠牌與貨號填入不同品名，請先核對。');
+        entries.set(key,{collection:'products',id:productId,record:product,createIfMissing:!found});
+        resolved.push({...item,productId,brand,brandId:product.brandId||brandIdForName(brand)});
+    }
+    return {items:resolved,supplier:{...supplierRecord,id:supplierId,supplierId},entries:[...entries.values()]};
+}
+async function saveFormalPurchaseDocument(record, {actorUid=currentUser?.uid,actorRole=currentUserRole,expectedRevision=0,masterPlan=null}={}) {
     const check = () => {
         if (!actorUid || actorUid!==currentUser?.uid || actorRole!==currentUserRole
             || !canCreatePurchaseOrderCapability() || !canAccessPage('orders.po'))
@@ -25,6 +81,23 @@ async function saveFormalPurchaseDocument(record, {actorUid=currentUser?.uid,act
     await runRoleTransaction(async tx=>{
         check();
         const ref=db.collection('purchaseOrders').doc(record.poNo),snapshot=await tx.get(ref);
+        const masterWrites=[];
+        for(const entry of masterPlan?.entries||[]){
+            if(!['products','suppliers'].includes(entry.collection)||!entry.id||entry.id.includes('/'))throw Error('採購主檔識別不正確。');
+            const masterRef=db.collection(entry.collection).doc(entry.id),prior=await tx.get(masterRef);
+            if(prior.exists){
+                const live=prior.data();
+                if(live.active===false||live.status==='INACTIVE'
+                    ||(entry.collection==='products'&&String(live.productType||live.type||'').toUpperCase()==='SERVICE')
+                    ||directPurchaseMasterIdentity(entry.collection,live)!==directPurchaseMasterIdentity(entry.collection,entry.record))
+                    throw Error('採購主檔已變更、停用或識別衝突，請重新核對。');
+                entry.savedRecord=live;
+            }else{
+                if(!entry.createIfMissing)throw Error('既有採購主檔已不存在，請重新核對。');
+                masterWrites.push({ref:masterRef,record:entry.record});
+                entry.savedRecord=entry.record;
+            }
+        }
         check();
         if (snapshot.exists) {
             saved=snapshot.data();
@@ -36,8 +109,10 @@ async function saveFormalPurchaseDocument(record, {actorUid=currentUser?.uid,act
                 || expectedRevision!==(saved.documentRevision||1))
                 throw Error('這個單號已有不同內容，請重新載入原文件後再編輯。');
             saved={...record,createdAt:saved.createdAt,documentRevision:expectedRevision+1,updatedAt:new Date().toISOString()};
+            for(const master of masterWrites)tx.set(master.ref,master.record);
             tx.set(ref,saved);return;
         }
+        for(const master of masterWrites)tx.set(master.ref,master.record);
         saved=record;tx.set(ref,record);
     });
     check();return {id:saved.poNo,...saved};
