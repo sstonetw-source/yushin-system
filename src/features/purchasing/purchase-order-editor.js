@@ -275,7 +275,7 @@ window.onDirectPoCodeChange = async function(idx, value) {
         updatePoSaveStatus('此貨號對應多筆商品，請在品名欄選擇正確廠牌與商品。');
         return;
     }
-    if(!match)updatePoSaveStatus('找不到有效商品，請核對貨號與廠牌。',true);
+    if(!match)updatePoSaveStatus('新產品請填寫廠牌、品名與進貨單價，儲存採購文件時會一併建立主檔。');
     if (!poItems[idx] || String(poItems[idx].itemCode || '').trim() !== requestedCode) return;
     try {await applyDirectPoProduct(idx,requestedCode,match);}
     catch(error){updatePoSaveStatus('商品成本讀取失敗，請以原貨號重試：'+error.message,true);}
@@ -326,6 +326,10 @@ window.updateDirectPoText = function(idx, field, value) {
     poItems[idx][field] = field === 'brand' ? resolveBrandName(value) : String(value || '').trim();
     if (field === 'brand') {
         poItems[idx].brandId = brandIdForName(poItems[idx].brand);
+        if (!poItems[idx].productId) {
+            poAllItems=poItems;
+            return;
+        }
         if (poItems[idx].itemCode) {
             onDirectPoCodeChange(idx, poItems[idx].itemCode);
             return;
@@ -954,21 +958,6 @@ window.printPurchaseOrder = async function({download=true} = {}) {
     if(poDirectStockMode&&poItems.some(item=>(item.fulfillmentType||'WAREHOUSE')!=='DIRECT_SHIP'&&!warehouseMasterCache.some(warehouse=>warehouse.id===item.warehouseId&&warehouse.active!==false&&!warehouse.systemCustody&&warehouse.warehouseType!=='CUSTODY'&&!warehouse.id.startsWith('custody-')))){
         updatePoSaveStatus('入庫倉庫無效，請重新選擇有效的實體倉庫。',true);return;
     }
-    if (poDirectStockMode) {
-        const unmatchedStockItems = poItems.filter(item => {
-            const productId = String(item.productId || '').trim();
-            const match = priceList.find(product=>String(product.productId||stableProductId(product))===productId&&product.active!==false&&product.status!=='INACTIVE');
-            if (!productId || !match) return true;
-            const matchedProductId = String(match.productId || stableProductId(match) || '').trim();
-            return matchedProductId !== productId
-                || normalizeItemCode(match.model||'')!==normalizeItemCode(item.itemCode||'')
-                || normalizeBrandLookupKey(match.brand || '') !== normalizeBrandLookupKey(item.brand || '');
-        });
-        if (unmatchedStockItems.length) {
-            alert('庫存採購的每個品項都必須對應產品主檔。請重新選擇有效貨號後再建立採購單。');
-            return;
-        }
-    }
     if (poItems.some(item => (item.fulfillmentType || 'WAREHOUSE') !== 'DIRECT_SHIP' && !String(item.warehouseId || defaultWarehouse()?.id || '').trim())) {
         alert('入庫品項必須有倉庫，請先在倉庫管理建立預設倉庫。');
         return;
@@ -1000,8 +989,24 @@ window.printPurchaseOrder = async function({download=true} = {}) {
         return;
     }
     const orderIds = [...new Set(poItems.map(item => item.orderId).filter(Boolean))];
-    const supplierContact = supplierForVendorName(vendorName);
-    if(poDirectStockMode&&(!supplierContact||supplierContact.active===false)){updatePoSaveStatus('供應商無效，請從有效供應商主檔選擇。',true);return;}
+    const generation=poDirectStockOpenGeneration;
+    const checkMasterSession=()=>{
+        if(currentUser?.uid!==actorUid||currentUserRole!==actorRole||generation!==poDirectStockOpenGeneration
+            ||!canCreatePurchaseOrderCapability()||!canAccessPage('orders.po'))throw Error('登入身分或採購權限已變更。');
+    };
+    let masterPlan=null;
+    if(poDirectStockMode){
+        poSaveInProgress=true;updatePoSaveButton();
+        try {
+            const input=JSON.stringify(poItems);
+            masterPlan=await prepareDirectPurchaseMasters(JSON.parse(input),vendorName,checkMasterSession);
+            if(JSON.stringify(poItems)!==input||document.getElementById('poVendorName').value.trim()!==vendorName)
+                throw Error('採購內容已變更，請核對後重新儲存。');
+        }
+        catch(error){updatePoSaveStatus(error.message,true);return;}
+        finally {poSaveInProgress=false;updatePoSaveButton();}
+    }
+    const supplierContact=masterPlan?.supplier||supplierForVendorName(vendorName);
     if (!globalThis.YushinSupplier?.snapshotForPurchaseOrder) {
         throw new Error('Supplier core 未載入，無法建立供應商快照。');
     }
@@ -1015,7 +1020,7 @@ window.printPurchaseOrder = async function({download=true} = {}) {
     const expectedDateSource=expectedDateInput?.dataset.expectedDateSource
         || (expectedDate ? 'manual' : '');
     const scheduledPoItems=poItemsWithScheduleDates(
-        poItems,
+        masterPlan?.items||poItems,
         supplierSnapshot.supplierId||'',
         poDate,
         expectedDate,
@@ -1053,12 +1058,21 @@ window.printPurchaseOrder = async function({download=true} = {}) {
         button.innerText = '同步雲端中…';
     }
     updatePoSaveStatus('正在同步採購單到雲端…');
-    const generation=poDirectStockOpenGeneration;
     let saved=false;
     try {
-        const documentRecord=await saveFormalPurchaseDocument(poRecord,{actorUid,actorRole,expectedRevision:originalDraft?.documentRevision|| (originalDraft?1:0)});
+        const documentRecord=await saveFormalPurchaseDocument(poRecord,{actorUid,actorRole,expectedRevision:originalDraft?.documentRevision|| (originalDraft?1:0),masterPlan});
         saved=true;
         if(currentUser?.uid!==actorUid || currentUserRole!==actorRole || generation!==poDirectStockOpenGeneration)return;
+        for(const entry of masterPlan?.entries||[]){
+            if(entry.collection==='products'){
+                syncSavedProductMaster(entry.id,entry.savedRecord);
+                productCodeMatchCache.delete(normalizeItemCodeLoose(entry.savedRecord.manufacturerPartNo));
+            }else{
+                supplierMasterCache=supplierMasterCache.filter(s=>(s.id||s.supplierId)!==entry.id);
+                supplierMasterCache.push({...entry.savedRecord,id:entry.id});
+            }
+        }
+        if(masterPlan)refreshPriceDatalists();
         cachePurchaseOrderDocument(documentRecord);
         poEditingId=documentRecord.id;poIncomingSyncPending=false;
         document.getElementById('poVendorName').value=documentRecord.vendorName;
