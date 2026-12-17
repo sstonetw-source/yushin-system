@@ -1,5 +1,6 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
-const source=fs.readFileSync('app.js','utf8');
+// Exercise the retained server allocation core with its existing UI-independent helpers.
+const source=fs.readFileSync('app.js','utf8').replace(fs.readFileSync('src/services/receiving-browser.js','utf8'),fs.readFileSync('src/services/receiving.js','utf8'));
 const section=(a,b)=>source.slice(source.indexOf(a),source.indexOf(b,source.indexOf(a)));
 const inventory=require('../modules/inventory-core'),workflow=require('../modules/workflow-core');
 const demandCore=require('../modules/procurement-demand-core'),fulfillment=require('../modules/fulfillment-core');

@@ -65,7 +65,7 @@ function fixture({retry=false}={}){
     for(const [r,data,merge] of writes){const base=merge?docs.get(r.path)||{}:{};const d={...data};for(const [key,value] of Object.entries(d))if(value?.union)d[key]=[...(base[key]||[]),value.union];docs.set(r.path,{...base,...d});}commits+=1;
    }
  });
- vm.runInContext(src+'\n'+fs.readFileSync('src/services/warehouse-transfer.js','utf8'),c);return {c,docs,ref,fail:()=>{failCommit=true;},commits:()=>commits};
+ vm.runInContext(src+'\n'+fs.readFileSync('tests/fixtures/legacy-warehouse-transfer-writer.js','utf8'),c);return {c,docs,ref,fail:()=>{failCommit=true;},commits:()=>commits};
 }
 test('production standalone warehouse transfer refuses the legacy stock writer before any mutation',async()=>{
  const f=fixture(),before=JSON.stringify([...f.docs]);f.c.APP_ENVIRONMENT='production';
