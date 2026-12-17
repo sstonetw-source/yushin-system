@@ -19,7 +19,7 @@ test('production recovery uses the original movement after a lost reply and refu
  const calls=[];
  let lost=true,role='warehouse';
  const app={options:{projectId:'yu-shing-company'}};
- const context=vm.createContext({APP_ENVIRONMENT:'production',YUSHIN_PRODUCTION_FREE_STOCK_RECOVERY_BACKEND:true,
+ const context=vm.createContext({APP_ENVIRONMENT:'production',
   location:{origin:'https://sstonetw-source.github.io',pathname:'/yushin-system/'},
   currentUser:{uid:'U'},currentUserRole:role,canReceiveInventoryCapability:()=>true,canAccessPage:()=>true,
   db:{app},firebase:{auth:()=>({app,currentUser:{uid:'U'}}),app:()=>({functions:()=>({app,
@@ -30,6 +30,7 @@ test('production recovery uses the original movement after a lost reply and refu
      maxQty:2,allocatedQty:2,recoveryPending:false,affectedOrderIds:['O']}};
    }})}),functions:()=>{}}
  });
+ vm.runInContext(fs.readFileSync('transaction-rollout-config.js','utf8'),context);
  vm.runInContext(fs.readFileSync('modules/free-stock-recovery.js','utf8'),context);
  const api=context.YushinFreeStockRecovery;
  await assert.rejects(api.resumeV2Recovery('original-movement'),/reply lost/);
