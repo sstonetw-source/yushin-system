@@ -27,19 +27,20 @@ test('receiving Feature owns task snapshots and presentation, without Firestore 
   assert.doesNotMatch(feature,/runRoleTransaction|db\.runTransaction|db\.batch|tx\.(?:set|update|delete)\(/);
   assert.doesNotMatch(feature,/db\.collection\(/);
 });
-test('receipt APIs and task workspace each have one owner in the generated source manifest',()=>{
+test('browser receipt transport and server accounting have separate explicit build ownership',()=>{
   const sources=walk('src');
   for(const name of ['receiveSupplyOrderRecord','allocateFreeReceiptStockToShortages']){
-    assert.deepEqual(sources.filter(file=>new RegExp('async function '+name+'\\(').test(read(file))),['src/services/receiving.js']);
+    assert.deepEqual(sources.filter(file=>new RegExp('async function '+name+'\\(').test(read(file))),['src/services/receiving-browser.js','src/services/receiving.js']);
   }
   assert.deepEqual(sources.filter(file=>/async function refreshAffectedOrderCaches\(/.test(read(file))),['src/features/orders/order-workspace.js']);
   const manifest=JSON.parse(read('tools/build-app.cjs').match(/const parts = (\[[\s\S]*?\]);/)[1]);
-  assert.equal(manifest[manifest.indexOf('src/services/receiving.js')+1],'src/features/purchasing/receiving-workspace.js');
+  assert.equal(manifest.includes('src/services/receiving.js'),false);
+  assert.equal(manifest[manifest.indexOf('src/services/receiving-browser.js')+1],'src/features/purchasing/receiving-workspace.js');
 });
 test('free-stock and transfer Features explicitly wire postcommit cache notifications',()=>{
   assert.match(read('modules/free-stock-recovery.js'),/allocate:\(\.\.\.args\)=>allocateFreeReceiptStockToShortages\(\.\.\.args,invalidateWarehouseStockCache\)/);
   assert.match(read('modules/warehouse-logistics.js'),/commitWarehouseTransferReceipt\(id,\{onStockCommitted:invalidateWarehouseStockCache\}\)/);
-  assert.match(read('src/services/warehouse-transfer.js'),/assertActor,onStockCommitted\)/);
+  assert.match(read('src/services/warehouse-transfer.js'),/return commitMainTransferPhysicalBackend\('RECEIVE',id\)/);
 });
 test('supply Service owns incoming, cancellation and finalization without editor or UI state',()=>{
   const service=read('src/services/supply-order.js');
@@ -165,13 +166,13 @@ test('single and batch warehouse shipments share one service and order-delivery 
 test('warehouse transfer dispatch and receipt are owned by one service, not the logistics UI',()=>{
  const ui=read('modules/warehouse-logistics.js');
  assert.doesNotMatch(ui,/async function commitWarehouseTransfer|function writeTransferLots/);
- for(const name of ['commitWarehouseTransfer','commitWarehouseTransferReceipt','writeTransferLots']){
+ for(const name of ['commitWarehouseTransfer','commitWarehouseTransferReceipt']){
    const declarations=walk('src').filter(file=>new RegExp('function '+name+'\\(').test(read(file)));
    assert.deepEqual(declarations,['src/services/warehouse-transfer.js']);
  }
  const service=read('src/services/warehouse-transfer.js');
- assert.match(service,/runRoleTransaction/);assert.doesNotMatch(service,/document\.|alert\(|showActionFeedback/);
- assert.match(service,/YushinFulfillment\.deliveryQuantities\(item\)/);
+ assert.doesNotMatch(service,/runRoleTransaction|tx\.|document\.|alert\(|showActionFeedback/);
+ assert.match(service,/return commitOrderTransferBackend\(/);
  assert.match(ui,/handoff:true,expectedWarehouseId:row.warehouseId,expectedPlan:savedRowPlan\(row\)/);
 });
 test('main transfer request UI delegates stock hold and release exclusively to trusted backend',()=>{

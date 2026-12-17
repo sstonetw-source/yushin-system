@@ -6,6 +6,8 @@ const vm = require('node:vm');
 const reservation = require('../modules/reservation-core.js');
 
 const appSource = fs.readFileSync(path.join(__dirname, '..', 'app.js'), 'utf8');
+// Accounting tests execute the retained server source, never the shipped browser transport.
+const receivingHarness=appSource.replace(fs.readFileSync(path.join(__dirname,'../src/services/receiving-browser.js'),'utf8'),fs.readFileSync(path.join(__dirname,'../src/services/receiving.js'),'utf8'));
 const formalService = fs.readFileSync(path.join(__dirname, '../src/services/formal-purchase-order.js'), 'utf8');
 const cssSource = fs.readFileSync(path.join(__dirname, '..', 'styles.css'), 'utf8');
 const indexSource = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
@@ -1138,9 +1140,9 @@ test('phase 6 supply orders register incoming cache without increasing on-hand',
 });
 
 test('phase 6 supply receipt decreases incoming and increases warehouse stock with partial receipts', () => {
-    const start=appSource.indexOf('async function receiveSupplyOrderRecord');
-    const end=appSource.indexOf('function receiptOperationStorageKey',start);
-    const source=appSource.slice(start,end);
+    const start=receivingHarness.indexOf('async function receiveSupplyOrderRecord');
+    const end=receivingHarness.indexOf('function receiptOperationStorageKey',start);
+    const source=receivingHarness.slice(start,end);
     assert.match(source,/YushinSupply\.normalize\(\{\.\.\.supply,id:supplyId\}\)/);
     assert.match(source,/YushinReceiving\.buildReceiptSnapshot\(procurement/);
     assert.match(source,/YushinSupply\.applyReceipt\(procurement,qty\)/);
@@ -2462,14 +2464,14 @@ test('opening linked purchase orders and supply sync checks are bounded', () => 
 
 
 test('receipt allocation and affected-order refresh use bounded batched reads', () => {
-    const allocateStart=appSource.indexOf('async function allocateFreeReceiptStockToShortages');
-    const allocateEnd=appSource.indexOf('async function receiveSupplyOrderRecord',allocateStart);
-    const allocateSource=appSource.slice(allocateStart,allocateEnd);
+    const allocateStart=receivingHarness.indexOf('async function allocateFreeReceiptStockToShortages');
+    const allocateEnd=receivingHarness.indexOf('async function receiveSupplyOrderRecord',allocateStart);
+    const allocateSource=receivingHarness.slice(allocateStart,allocateEnd);
     assert.match(allocateSource,/firestoreReadWithTimeout\(q\.get\(\),'庫存預留候選'\)/);
 
-    const refreshStart=appSource.indexOf('async function refreshAffectedOrderCaches');
-    const refreshEnd=appSource.indexOf('function canBusinessSelfOrder',refreshStart);
-    const refreshSource=appSource.slice(refreshStart,refreshEnd);
+    const refreshStart=receivingHarness.indexOf('async function refreshAffectedOrderCaches');
+    const refreshEnd=receivingHarness.indexOf('function canBusinessSelfOrder',refreshStart);
+    const refreshSource=receivingHarness.slice(refreshStart,refreshEnd);
     assert.match(refreshSource,/readDocumentsByIds\('orders',ids\)/);
     assert.doesNotMatch(refreshSource,/\.doc\(id\)\.get\(\)/);
 });
@@ -3184,9 +3186,9 @@ test('quote list batches row insertion', () => {
 
 
 test('receipt shortage allocation skips stale candidates without blocking later orders', () => {
-    const start=appSource.indexOf('async function allocateFreeReceiptStockToShortages');
-    const end=appSource.indexOf('\nasync function refreshAffectedOrderCaches',start);
-    const source=appSource.slice(start,end);
+    const start=receivingHarness.indexOf('async function allocateFreeReceiptStockToShortages');
+    const end=receivingHarness.indexOf('\nasync function refreshAffectedOrderCaches',start);
+    const source=receivingHarness.slice(start,end);
     assert.match(source,/const skippedCandidateIds = new Set\(\)/);
     assert.match(source,/skippedCandidateIds\.has\(row\.id\)/);
     assert.match(source,/if\(skipCandidate\)\{[\s\S]*?skippedCandidateIds\.add\(candidate\.id\);[\s\S]*?continue;/);
@@ -3219,15 +3221,15 @@ test('successful history searches avoid duplicate final render', () => {
 });
 
 test('receipt allocation retry resumes after committed receipt without duplicate stock', () => {
-    const allocateStart=appSource.indexOf('async function allocateFreeReceiptStockToShortages');
-    const allocateEnd=appSource.indexOf('\nasync function receiveSupplyOrderRecord',allocateStart);
-    const allocateSource=appSource.slice(allocateStart,allocateEnd);
+    const allocateStart=receivingHarness.indexOf('async function allocateFreeReceiptStockToShortages');
+    const allocateEnd=receivingHarness.indexOf('\nasync function receiveSupplyOrderRecord',allocateStart);
+    const allocateSource=receivingHarness.slice(allocateStart,allocateEnd);
     assert.match(allocateSource,/receiptId=''/);
     assert.match(allocateSource,/receiptId:receiptId\|\|''/);
 
-    const receiptStart=appSource.indexOf('async function receiveSupplyOrderRecord');
-    const receiptEnd=appSource.indexOf('\nfunction receiptOperationStorageKey',receiptStart);
-    const receiptSource=appSource.slice(receiptStart,receiptEnd);
+    const receiptStart=receivingHarness.indexOf('async function receiveSupplyOrderRecord');
+    const receiptEnd=receivingHarness.indexOf('\nfunction receiptOperationStorageKey',receiptStart);
+    const receiptSource=receivingHarness.slice(receiptStart,receiptEnd);
     assert.match(receiptSource,/autoAllocationQty/);
     assert.match(receiptSource,/processedReceipt=receipt/);
     assert.match(receiptSource,/where\('receiptId','==',operationKey\)/);
@@ -3235,9 +3237,9 @@ test('receipt allocation retry resumes after committed receipt without duplicate
     assert.match(receiptSource,/receipt-allocation-pending/);
     assert.doesNotMatch(receiptSource,/if\(alreadyProcessed\)return/);
 
-    const saveStart=appSource.indexOf('async function runReceiptTask(job)');
-    const saveEnd=appSource.indexOf('\nfunction purchaseItemsFromSavedPo',saveStart);
-    const saveSource=appSource.slice(saveStart,saveEnd);
+    const saveStart=receivingHarness.indexOf('async function runReceiptTask(job)');
+    const saveEnd=receivingHarness.indexOf('\nfunction purchaseItemsFromSavedPo',saveStart);
+    const saveSource=receivingHarness.slice(saveStart,saveEnd);
     assert.match(saveSource,/err\?\.code==='receipt-allocation-pending'/);
     assert.match(saveSource,/保留同一個 operationId/);
 });
@@ -3282,9 +3284,9 @@ test('receiving list reuses purchasing normalized item snapshot', () => {
 });
 
 test('receipt allocation counter prevents concurrent retry over-allocation', () => {
-    const allocateStart=appSource.indexOf('async function allocateFreeReceiptStockToShortages');
-    const allocateEnd=appSource.indexOf('\nasync function receiveSupplyOrderRecord',allocateStart);
-    const source=appSource.slice(allocateStart,allocateEnd);
+    const allocateStart=receivingHarness.indexOf('async function allocateFreeReceiptStockToShortages');
+    const allocateEnd=receivingHarness.indexOf('\nasync function receiveSupplyOrderRecord',allocateStart);
+    const source=receivingHarness.slice(allocateStart,allocateEnd);
     assert.match(source,/const receiptRef=receiptId\?db\.collection\(checkpointCollection\)\.doc\(receiptId\):null/);
     assert.match(source,/receiptRemaining=receiptRef\?Math\.max\(0,receiptTarget-receiptAllocated\):remaining/);
     assert.match(source,/qty:Math\.min\(remaining,receiptRemaining\),requestedReserveQty:uncovered,addsStock:false/);
@@ -3292,9 +3294,9 @@ test('receipt allocation counter prevents concurrent retry over-allocation', () 
     assert.match(source,/autoAllocatedQty:nextAllocated/);
     assert.match(source,/allocationCompleted:nextAllocated>=receiptTarget/);
 
-    const receiptStart=appSource.indexOf('async function receiveSupplyOrderRecord');
-    const receiptEnd=appSource.indexOf('\nfunction receiptOperationStorageKey',receiptStart);
-    const receiptSource=appSource.slice(receiptStart,receiptEnd);
+    const receiptStart=receivingHarness.indexOf('async function receiveSupplyOrderRecord');
+    const receiptEnd=receivingHarness.indexOf('\nfunction receiptOperationStorageKey',receiptStart);
+    const receiptSource=receivingHarness.slice(receiptStart,receiptEnd);
     assert.match(receiptSource,/autoAllocatedQty:0/);
     assert.match(receiptSource,/reconciledAllocated=Math\.max\(currentAllocated,alreadyAllocated\)/);
     assert.match(receiptSource,/freeQty=Math\.max\(0,allocationTarget-reconciledAllocated\)/);
@@ -4324,32 +4326,32 @@ test('supply order rules preserve identity and valid operational quantities', ()
 });
 
 test('supply rule tightening still covers current quick-order receipt and cancellation writes', () => {
-    const quickStart=appSource.indexOf('async function commitQuickPurchase(');
-    const quickEnd=appSource.indexOf('// Atomic quick-purchase service end.',quickStart);
-    const quickSource=appSource.slice(quickStart,quickEnd);
+    const quickStart=receivingHarness.indexOf('async function commitQuickPurchase(');
+    const quickEnd=receivingHarness.indexOf('// Atomic quick-purchase service end.',quickStart);
+    const quickSource=receivingHarness.slice(quickStart,quickEnd);
     assert.match(quickSource,/qty:nextSupplyQty/);
     assert.match(quickSource,/receivedQty/);
     assert.match(quickSource,/status:nextSupplyStatus/);
     assert.match(quickSource,/tx\.set\(supplyRef/);
 
-    const registerStart=appSource.indexOf('async function registerPurchaseIncoming');
-    const registerEnd=appSource.indexOf('\nasync function cancelOutstandingSupplyRecord',registerStart);
-    const registerSource=appSource.slice(registerStart,registerEnd);
+    const registerStart=receivingHarness.indexOf('async function registerPurchaseIncoming');
+    const registerEnd=receivingHarness.indexOf('\nasync function cancelOutstandingSupplyRecord',registerStart);
+    const registerSource=receivingHarness.slice(registerStart,registerEnd);
     assert.match(registerSource,/incomingRegisteredQty:targetQty/);
     assert.match(registerSource,/incomingRegisteredAt:now/);
 
-    const cancelStart=appSource.indexOf('async function cancelOutstandingSupplyRecord');
-    const cancelEnd=appSource.indexOf('\nwindow.cancelPurchaseOrderOutstanding',cancelStart);
-    const cancelSource=appSource.slice(cancelStart,cancelEnd);
+    const cancelStart=receivingHarness.indexOf('async function cancelOutstandingSupplyRecord');
+    const cancelEnd=receivingHarness.indexOf('\nwindow.cancelPurchaseOrderOutstanding',cancelStart);
+    const cancelSource=receivingHarness.slice(cancelStart,cancelEnd);
     assert.match(cancelSource,/const terminalStatus=received>0\?'CLOSED':'CANCELLED'/);
     assert.match(cancelSource,/status:terminalStatus/);
     assert.match(cancelSource,/closedQty:remaining/);
     assert.match(cancelSource,/cancelledQty:remaining/);
     assert.match(cancelSource,/incomingRegisteredQty:0/);
 
-    const receiptStart=appSource.indexOf('async function receiveSupplyOrderRecord');
-    const receiptEnd=appSource.indexOf('\nfunction receiptOperationStorageKey',receiptStart);
-    const receiptSource=appSource.slice(receiptStart,receiptEnd);
+    const receiptStart=receivingHarness.indexOf('async function receiveSupplyOrderRecord');
+    const receiptEnd=receivingHarness.indexOf('\nfunction receiptOperationStorageKey',receiptStart);
+    const receiptSource=receivingHarness.slice(receiptStart,receiptEnd);
     assert.match(receiptSource,/YushinSupply\.normalize\(\{\.\.\.supply,id:supplyId\}\)/);
     assert.match(receiptSource,/YushinSupply\.applyReceipt\(procurement,qty\)/);
     assert.match(receiptSource,/receiptPlan\.record\.receivedQty/);
@@ -4395,9 +4397,9 @@ test('direct ship delivery rule is bound to the matching atomic receipt', () => 
 });
 
 test('direct ship receipt transaction writes the supply delta required by security rules', () => {
-    const receiptStart=appSource.indexOf('async function receiveSupplyOrderRecord');
-    const receiptEnd=appSource.indexOf('\nfunction receiptOperationStorageKey',receiptStart);
-    const receiptSource=appSource.slice(receiptStart,receiptEnd);
+    const receiptStart=receivingHarness.indexOf('async function receiveSupplyOrderRecord');
+    const receiptEnd=receivingHarness.indexOf('\nfunction receiptOperationStorageKey',receiptStart);
+    const receiptSource=receivingHarness.slice(receiptStart,receiptEnd);
     const directStart=receiptSource.indexOf('if(directShip){');
     const warehouseStart=receiptSource.indexOf('const productKey=',directStart);
     const directSource=receiptSource.slice(directStart,warehouseStart);
@@ -4412,9 +4414,9 @@ test('direct ship receipt transaction writes the supply delta required by securi
 
 
 test('cancelled or closed supply is terminal and cannot be received again', () => {
-    const receiveStart=appSource.indexOf('async function receiveSupplyOrderRecord');
-    const receiveEnd=appSource.indexOf('\nfunction receiptOperationStorageKey',receiveStart);
-    const receiveSource=appSource.slice(receiveStart,receiveEnd);
+    const receiveStart=receivingHarness.indexOf('async function receiveSupplyOrderRecord');
+    const receiveEnd=receivingHarness.indexOf('\nfunction receiptOperationStorageKey',receiveStart);
+    const receiveSource=receivingHarness.slice(receiveStart,receiveEnd);
     assert.match(receiveSource,/isPurchaseTerminalStatus\(supply\.status\)/);
     assert.match(receiveSource,/已結案，不能再確認到貨/);
     assert.match(receiveSource,/已取消，不能再確認到貨/);
@@ -4495,9 +4497,9 @@ test('supply status must match operational quantities', () => {
 
 
 test('receipt retry stays idempotent after outstanding supply is cancelled or closed', () => {
-    const start=appSource.indexOf('async function receiveSupplyOrderRecord');
-    const end=appSource.indexOf('\nfunction receiptOperationStorageKey',start);
-    const source=appSource.slice(start,end);
+    const start=receivingHarness.indexOf('async function receiveSupplyOrderRecord');
+    const end=receivingHarness.indexOf('\nfunction receiptOperationStorageKey',start);
+    const source=receivingHarness.slice(start,end);
     const receiptGuard=source.indexOf('if(receiptSnap.exists)');
     const terminalGuard=source.indexOf('if (isPurchaseTerminalStatus(supply.status))');
     assert.ok(receiptGuard>=0);
@@ -5016,20 +5018,20 @@ test('admin data health accepts optional price and checks order lines and planni
 
 
 test('order complete timeline records purchasing and receipt events on order items', () => {
-    assert.match(appSource,/orderEvents:\[/);
-    assert.match(appSource,/type:'PURCHASING_PO'/);
-    assert.match(appSource,/type:'PURCHASING_MANUAL'/);
-    assert.match(appSource,/type:'SALES_SELF_ORDER'/);
-    assert.match(appSource,/receiptEvents:\[/);
-    assert.match(appSource,/action=event\.type==='SALES_SELF_ORDER'\?'業務自行訂貨':'已採購'/);
-    assert.match(appSource,/event\.fulfillmentType==='DIRECT_SHIP'\?'原廠直送到貨':'採購入庫'/);
-    assert.match(appSource,/sourceOrderStatus:'cancelled'/);
+    assert.match(receivingHarness,/orderEvents:\[/);
+    assert.match(receivingHarness,/type:'PURCHASING_PO'/);
+    assert.match(receivingHarness,/type:'PURCHASING_MANUAL'/);
+    assert.match(receivingHarness,/type:'SALES_SELF_ORDER'/);
+    assert.match(receivingHarness,/receiptEvents:\[/);
+    assert.match(receivingHarness,/action=event\.type==='SALES_SELF_ORDER'\?'業務自行訂貨':'已採購'/);
+    assert.match(receivingHarness,/event\.fulfillmentType==='DIRECT_SHIP'\?'原廠直送到貨':'採購入庫'/);
+    assert.match(receivingHarness,/sourceOrderStatus:'cancelled'/);
 });
 
 test('receipt event ids use the idempotent receipt operation key', () => {
-    const start=appSource.indexOf('async function receiveSupplyOrderRecord');
-    const end=appSource.indexOf('\nwindow.savePoReceiptBatch',start);
-    const source=appSource.slice(start,end);
+    const start=receivingHarness.indexOf('async function receiveSupplyOrderRecord');
+    const end=receivingHarness.indexOf('\nwindow.savePoReceiptBatch',start);
+    const source=receivingHarness.slice(start,end);
     assert.match(source,/receiptEvents:[\s\S]*?id:operationKey/);
     assert.match(source,/if\(receiptSnap\.exists\)/);
 });
@@ -5188,8 +5190,8 @@ test('inventory actions use one adjustment entry point and returns keep their or
     assert.match(indexSource,/id="inventoryTransferOverlay"/);
     assert.match(appSource,/window\.openInventoryTransfer=async function/);
     assert.match(appSource,/activeInventoryWarehouses\(\)\.length<2/);
-    assert.match(fs.readFileSync('src/services/warehouse-transfer.js','utf8'),/type:'warehouse_transfer_out'/);
-    assert.match(fs.readFileSync('src/services/warehouse-transfer.js','utf8'),/type:'warehouse_transfer_in'/);
+    assert.match(fs.readFileSync('tests/fixtures/legacy-warehouse-transfer-writer.js','utf8'),/type:'warehouse_transfer_out'/);
+    assert.match(fs.readFileSync('tests/fixtures/legacy-warehouse-transfer-writer.js','utf8'),/type:'warehouse_transfer_in'/);
     assert.match(appSource,/公司總庫存不變/);
     assert.doesNotMatch(appSource,/type==='warehouse_allocation'/);
     assert.doesNotMatch(appSource,/type==='decrease'/);

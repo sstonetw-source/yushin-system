@@ -13,6 +13,8 @@ const installUiWorkActions = require('./helpers/ui-work-action-fixture.cjs');
 const app = fs.readFileSync(path.join(__dirname, '..', 'app.js'), 'utf8');
 const html = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
 const styles = fs.readFileSync(path.join(__dirname, '..', 'styles.css'), 'utf8');
+// Accounting tests execute the retained server source, never the shipped browser transport.
+const receivingHarness=app.replace(fs.readFileSync(path.join(__dirname,'../src/services/receiving-browser.js'),'utf8'),fs.readFileSync(path.join(__dirname,'../src/services/receiving.js'),'utf8'));
 const formalService = fs.readFileSync(path.join(__dirname, '../src/services/formal-purchase-order.js'), 'utf8');
 
 function purchaseCopyHarness({allowed = true, editable = true, saving = false, searchOnly = false} = {}) {
@@ -530,9 +532,9 @@ test('purchase receiving queue calculates progress from supply orders only',()=>
 });
 
 test('supply receipt synchronizes received quantity back to the source order item through receiving core',()=>{
-    const start=app.indexOf('async function receiveSupplyOrderRecord');
-    const end=app.indexOf('function receiptOperationStorageKey',start);
-    const source=app.slice(start,end);
+    const start=receivingHarness.indexOf('async function receiveSupplyOrderRecord');
+    const end=receivingHarness.indexOf('function receiptOperationStorageKey',start);
+    const source=receivingHarness.slice(start,end);
     assert.match(source,/const receiptPlan=globalThis\.YushinReceiving\.applyReceiptToOrderItem\(\{\.\.\.item,reservedQty:currentReserved\},qty,warehouseShipmentContext\)/);
     assert.match(source,/const currentReserved=Math\.max\(0,Number\(reservation\.quantity\|\|0\)\)/);
     assert.match(source,/const next=receiptPlan\.item/);
@@ -546,18 +548,18 @@ test('supply receipt synchronizes received quantity back to the source order ite
 
 
 test('self-order receipt uses receiving core receivedQty without adding it twice',()=>{
-    assert.match(app,/const receiptPlan=globalThis\.YushinReceiving\.applyReceiptToOrderItem\(\{\.\.\.item,reservedQty:currentReserved\},qty,warehouseShipmentContext\);/);
-    assert.match(app,/const next=receiptPlan\.item/);
-    assert.match(app,/if\(!reservationSnap\.exists\)throw new Error\('來源訂單缺少庫存預留紀錄/);
-    assert.doesNotMatch(app,/\{\.\.\.next,receivedQty:Number\(item\.receivedQty\|\|0\)\+qty/);
+    assert.match(receivingHarness,/const receiptPlan=globalThis\.YushinReceiving\.applyReceiptToOrderItem\(\{\.\.\.item,reservedQty:currentReserved\},qty,warehouseShipmentContext\);/);
+    assert.match(receivingHarness,/const next=receiptPlan\.item/);
+    assert.match(receivingHarness,/if\(!reservationSnap\.exists\)throw new Error\('來源訂單缺少庫存預留紀錄/);
+    assert.doesNotMatch(receivingHarness,/\{\.\.\.next,receivedQty:Number\(item\.receivedQty\|\|0\)\+qty/);
 });
 
 
 test('self-order receipt keeps reservation from fulfillment core without adding reserveQty twice',()=>{
-    assert.match(app,/items\[itemIndex\]=\{[\s\S]*?\.\.\.next,[\s\S]*?reservedQty:next\.reservedQty,[\s\S]*?receiptEvents:\[/);
-    assert.doesNotMatch(app,/items\[itemIndex\]=\{\.\.\.next,reservedQty:next\.reservedQty,inventoryReservedQty:/);
-    assert.doesNotMatch(app,/reservedQty:Number\(item\.reservedQty\?\?item\.inventoryReservedQty\?\?0\)\+reserveQty/);
-    assert.match(app,/reserved:inv\.reserved\+reserveQty/);
+    assert.match(receivingHarness,/items\[itemIndex\]=\{[\s\S]*?\.\.\.next,[\s\S]*?reservedQty:next\.reservedQty,[\s\S]*?receiptEvents:\[/);
+    assert.doesNotMatch(receivingHarness,/items\[itemIndex\]=\{\.\.\.next,reservedQty:next\.reservedQty,inventoryReservedQty:/);
+    assert.doesNotMatch(receivingHarness,/reservedQty:Number\(item\.reservedQty\?\?item\.inventoryReservedQty\?\?0\)\+reserveQty/);
+    assert.match(receivingHarness,/reserved:inv\.reserved\+reserveQty/);
 });
 
 
@@ -600,9 +602,9 @@ test('purchasing work cards use demand queue for ordering and orders for downstr
 });
 
 test('shortage allocation requires both durable company and warehouse stock before reserving',()=>{
-    const start=app.indexOf('async function allocateFreeReceiptStockToShortages');
-    const end=app.indexOf('\nasync function receiveSupplyOrderRecord',start);
-    const source=app.slice(start,end);
+    const start=receivingHarness.indexOf('async function allocateFreeReceiptStockToShortages');
+    const end=receivingHarness.indexOf('\nasync function receiveSupplyOrderRecord',start);
+    const source=receivingHarness.slice(start,end);
     assert.ok(start>=0&&end>start);
     assert.match(source,/if\(!orderSnap\.exists\|\|!resSnap\.exists\|\|!whSnap\.exists\|\|!invSnap\.exists\)/);
     assert.match(source,/YushinReservation\.planReservationReceipt/);
@@ -611,7 +613,7 @@ test('shortage allocation requires both durable company and warehouse stock befo
 });
 
 test('shortage allocation maintains work indexes',()=>{
-    assert.match(app,/allocateFreeReceiptStockToShortages[\s\S]*?orderWorkIndexFields\(nextOrder\)/);
+    assert.match(receivingHarness,/allocateFreeReceiptStockToShortages[\s\S]*?orderWorkIndexFields\(nextOrder\)/);
 });
 
 
@@ -838,22 +840,22 @@ test('pending purchasing work reports a procurement-demand load failure', () => 
 });
 
 test('cancelled source is excluded from the order-aligned receiving queue', () => {
-    const listStart=app.indexOf('function renderPurchasingReceivingWorkList(');
-    const listEnd=app.indexOf('\nwindow.renderPoList',listStart);
-    const list=app.slice(listStart,listEnd);
+    const listStart=receivingHarness.indexOf('function renderPurchasingReceivingWorkList(');
+    const listEnd=receivingHarness.indexOf('\nwindow.renderPoList',listStart);
+    const list=receivingHarness.slice(listStart,listEnd);
     assert.match(list,/const lifecycle = lifecyclesByOrder\?\.get\(order\.id\) \|\| orderLifecycleInfo\(order, items\)/);
     assert.match(list,/if \(lifecycle\.status !== 'normal'\) return/);
     assert.match(list,/來源訂單已取消，直送不可確認/);
 
-    const start=app.indexOf('async function receiveSupplyOrderRecord');
-    const end=app.indexOf('function receiptOperationStorageKey',start);
-    assert.match(app.slice(start,end),/來源訂單已取消，不能繼續確認到貨/);
+    const start=receivingHarness.indexOf('async function receiveSupplyOrderRecord');
+    const end=receivingHarness.indexOf('function receiptOperationStorageKey',start);
+    assert.match(receivingHarness.slice(start,end),/來源訂單已取消，不能繼續確認到貨/);
 });
 
 test('direct-ship receipt writes the same authoritative delivery records used by order progress', () => {
-    const start=app.indexOf('async function receiveSupplyOrderRecord');
-    const end=app.indexOf('const productKey=supply.productKey',start);
-    const source=app.slice(start,end);
+    const start=receivingHarness.indexOf('async function receiveSupplyOrderRecord');
+    const end=receivingHarness.indexOf('const productKey=supply.productKey',start);
+    const source=receivingHarness.slice(start,end);
     assert.ok(start>=0&&end>start);
     assert.match(source,/id:`direct-\$\{operationKey\}`/);
     assert.match(source,/deliveryRecords=\[\.\.\.savedDeliveryRecords\(order\),deliveryRecord\]/);
@@ -863,9 +865,9 @@ test('direct-ship receipt writes the same authoritative delivery records used by
 });
 
 test('cancelled warehouse source still receives into free stock while direct ship stays blocked', () => {
-    const start=app.indexOf('async function receiveSupplyOrderRecord');
-    const end=app.indexOf('function receiptOperationStorageKey',start);
-    const source=app.slice(start,end);
+    const start=receivingHarness.indexOf('async function receiveSupplyOrderRecord');
+    const end=receivingHarness.indexOf('function receiptOperationStorageKey',start);
+    const source=receivingHarness.slice(start,end);
     const directStart=source.indexOf('if(directShip){');
     const warehouseStart=source.indexOf("const productKey=supply.productKey", directStart);
     const registeredStart=source.indexOf('const embeddedLots=', warehouseStart);
@@ -946,9 +948,9 @@ test('receiving queue keeps standalone stock and cancelled-order warehouse suppl
 });
 
 test('supply receipt retries are idempotent by operation id', () => {
-    const start=app.indexOf('async function receiveSupplyOrderRecord');
-    const end=app.indexOf('function receiptOperationStorageKey',start);
-    const source=app.slice(start,end);
+    const start=receivingHarness.indexOf('async function receiveSupplyOrderRecord');
+    const end=receivingHarness.indexOf('function receiptOperationStorageKey',start);
+    const source=receivingHarness.slice(start,end);
     assert.ok(start>=0&&end>start);
     assert.match(source,/operationKey=String\(operationId\|\|''\)\.trim\(\)/);
     assert.match(source,/const receiptRef=db\.collection\('receipts'\)\.doc\(operationKey\)/);
@@ -960,9 +962,9 @@ test('supply receipt retries are idempotent by operation id', () => {
     assert.match(source,/where\('receiptId','==',operationKey\)/);
     assert.match(source,/operationId:operationKey/);
 
-    const saveStart=app.indexOf('async function runReceiptTask(job)');
-    const saveEnd=app.indexOf('\nfunction purchaseItemsFromSavedPo',saveStart);
-    const save=app.slice(saveStart,saveEnd);
+    const saveStart=receivingHarness.indexOf('async function runReceiptTask(job)');
+    const saveEnd=receivingHarness.indexOf('\nfunction purchaseItemsFromSavedPo',saveStart);
+    const save=receivingHarness.slice(saveStart,saveEnd);
     assert.match(save,/operationBase=poReceiptOperationId\|\|ensureReceiptOperationId\(supplyId\)/);
     assert.match(save,/receiveSupplyOrderRecord\(supplyId,entry\.qty,entry\.lotNo,entry\.expiryDate,operationId,\{actorUid:job\.ownerUid,actorRole:job\.actorRole,onStockCommitted:invalidateWarehouseStockCache\}\)/);
     assert.match(save,/clearReceiptOperationId\(supplyId,job\.operationBase,job\.ownerUid\)/);
@@ -1301,9 +1303,9 @@ test('receipt modal close function exists and does not discard retry key', () =>
 });
 
 test('direct-ship replacement receipts preserve cumulative gross delivery events', () => {
-    const start=app.indexOf('async function receiveSupplyOrderRecord');
-    const end=app.indexOf('function receiptOperationStorageKey',start);
-    const source=app.slice(start,end);
+    const start=receivingHarness.indexOf('async function receiveSupplyOrderRecord');
+    const end=receivingHarness.indexOf('function receiptOperationStorageKey',start);
+    const source=receivingHarness.slice(start,end);
     assert.ok(start>=0&&end>start);
     assert.match(source,/const delivered=Number\(item\.deliveredQty\|\|0\)\+qty/);
     assert.doesNotMatch(source,/const delivered=Math\.min\(Number\(\(item\.orderedQty \?\? item\.qty\)/);
@@ -1311,18 +1313,18 @@ test('direct-ship replacement receipts preserve cumulative gross delivery events
 });
 
 test('receiving persists immutable ERP receipt snapshots through receiving core', () => {
-    const start=app.indexOf('async function receiveSupplyOrderRecord');
-    const end=app.indexOf('function receiptOperationStorageKey',start);
-    const source=app.slice(start,end);
+    const start=receivingHarness.indexOf('async function receiveSupplyOrderRecord');
+    const end=receivingHarness.indexOf('function receiptOperationStorageKey',start);
+    const source=receivingHarness.slice(start,end);
     assert.match(source,/YushinSupply\.normalize\(\{\.\.\.supply,id:supplyId\}\)/);
     assert.match(source,/YushinReceiving\.buildReceiptSnapshot/);
     assert.doesNotMatch(source,/tx\.set\(receiptRef,\{receiptId:operationKey/);
 });
 
 test('warehouse receiving no longer mutates purchase-order receipt state', () => {
-    const start=app.indexOf('async function receiveSupplyOrderRecord');
-    const end=app.indexOf('function receiptOperationStorageKey',start);
-    const source=app.slice(start,end);
+    const start=receivingHarness.indexOf('async function receiveSupplyOrderRecord');
+    const end=receivingHarness.indexOf('function receiptOperationStorageKey',start);
+    const source=receivingHarness.slice(start,end);
     assert.ok(start>=0&&end>start);
     assert.match(source,/(?:collection\('supplyOrders'\)|supplyOrdersCollection\(\))/);
     assert.match(source,/collection\('receipts'\)/);
@@ -1712,9 +1714,9 @@ test('acceptance flow keeps direct-ship procurement out of warehouse stock and h
     assert.equal(category({...afterReturn,supplyOrdered:12}), 'arrival');
     assert.equal(category({...afterReturn,supplyOrdered:12,received:12,grossDelivered:12}), 'complete');
 
-    const receiptStart=app.indexOf('async function receiveSupplyOrderRecord');
-    const receiptEnd=app.indexOf('\nfunction receiptOperationStorageKey',receiptStart);
-    const receiptSource=app.slice(receiptStart,receiptEnd);
+    const receiptStart=receivingHarness.indexOf('async function receiveSupplyOrderRecord');
+    const receiptEnd=receivingHarness.indexOf('\nfunction receiptOperationStorageKey',receiptStart);
+    const receiptSource=receivingHarness.slice(receiptStart,receiptEnd);
     const directStart=receiptSource.indexOf("if(directShip){");
     const warehouseStart=receiptSource.indexOf("const productKey=",directStart);
     const directSource=receiptSource.slice(directStart,warehouseStart);
@@ -2145,18 +2147,18 @@ test('system audit reconciles procurement demand from linked supply records', ()
 });
 
 test('purchase flows persist procurement demand through order and receipt transactions', () => {
-    assert.match(app, /collection\('procurementDemands'\)/);
-    const persistStart=app.indexOf('async function persistOrderProcurementDemands');
-    const persistEnd=app.indexOf('\nasync function syncOrderProcurementDemandLifecycle',persistStart);
+    assert.match(receivingHarness, /collection\('procurementDemands'\)/);
+    const persistStart=receivingHarness.indexOf('async function persistOrderProcurementDemands');
+    const persistEnd=receivingHarness.indexOf('\nasync function syncOrderProcurementDemandLifecycle',persistStart);
     assert.ok(persistStart>=0&&persistEnd>persistStart);
-    assert.match(app.slice(persistStart,persistEnd),/await runRoleTransaction\([\s\S]*?invalidateProcurementDemandQueue\(\)/);
-    assert.match(app, /demandId:demand\.demandId\s*\|\|\s*''/);
-    assert.match(app, /demandId:existingSupply\?\.demandId\|\|demandId\|\|''/);
-    assert.match(app, /demandId:demandProjection\.demandId\|\|''/);
-    assert.match(app, /tx\.set\(demandRef,demandDoc,\{merge:true\}\)/);
+    assert.match(receivingHarness.slice(persistStart,persistEnd),/await runRoleTransaction\([\s\S]*?invalidateProcurementDemandQueue\(\)/);
+    assert.match(receivingHarness, /demandId:demand\.demandId\s*\|\|\s*''/);
+    assert.match(receivingHarness, /demandId:existingSupply\?\.demandId\|\|demandId\|\|''/);
+    assert.match(receivingHarness, /demandId:demandProjection\.demandId\|\|''/);
+    assert.match(receivingHarness, /tx\.set\(demandRef,demandDoc,\{merge:true\}\)/);
     assert.match(formalService, /demandWrites\.forEach\(\(\{ref,doc\}\)=>transaction\.set\(ref,doc,\{merge:true\}\)\)/);
-    assert.equal((app.match(/updateDemandReceipt\(qty\)/g)||[]).length,2);
-    assert.match(app, /YushinProcurementDemand\.applyReceipt\(baseDemand,receiptQty\)/);
+    assert.equal((receivingHarness.match(/updateDemandReceipt\(qty\)/g)||[]).length,2);
+    assert.match(receivingHarness, /YushinProcurementDemand\.applyReceipt\(baseDemand,receiptQty\)/);
 });
 
 test('supplier settings live in purchasing workspace as one consolidated master-data surface', () => {
