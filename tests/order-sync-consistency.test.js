@@ -12,7 +12,10 @@ function fixture({items=[{itemId:'I',productId:'P',warehouseId:'W',qty:5}],onHan
   ['warehouses/W',{active:true,isDefault:true}],
   ['warehouseStocks/W__P',{productKey:'P',warehouseId:'W',onHand,reserved:0,incoming:0}]
  ]);
- let seq=0;const versions=new Map(),ref=path=>({path,id:path.split('/').at(-1),get:async()=>snap(path)});
+ let seq=0;const versions=new Map(),ref=path=>({path,id:path.split('/').at(-1),get:async options=>{
+  if(path==='orders/O'&&controls.readOrder)return controls.readOrder(options,()=>snap(path));
+  return snap(path);
+ }});
  const snap=path=>({exists:docs.has(path),data:()=>clone(docs.get(path)),id:path.split('/').at(-1)});
  const put=(path,data)=>{docs.set(path,clone(data));versions.set(path,(versions.get(path)||0)+1);};
  const db={collection:name=>({doc:id=>ref(name+'/'+(id||'E'+(++seq)))})};
@@ -168,4 +171,29 @@ test('cancellation after backend completion cannot launch initial self-order',as
  };
  await assert.rejects(f.sync(),/已取消／作廢/);
  assert.equal(f.controls.selfCalls,0);
+});
+
+// A successful transaction and a later default SDK read do not form one snapshot.
+// Delayed/offline cache fallback must never be treated as a newer worker.
+test('authoritative reservation checkpoints never accept an older SDK cache snapshot',async()=>{
+ const f=fixture();
+ f.put('orders/O',{...f.order(),inventoryReservationAttemptId:'current_123456789'});
+ const stale={...f.order(),inventoryReservationAttemptId:''};
+ const reads=[];f.controls.readOrder=(options,fresh)=>{
+  reads.push(options);return options?.source==='server'?fresh():{exists:true,data:()=>structuredClone(stale)};
+ };
+ f.c.orderReservationBackendEnabled=()=>true;
+ f.c.commitNewOrderReservationPreview=async(id,live)=>{
+  f.put('orders/O',{...live,inventoryReservationStatus:'completed',items:[{...live.items[0],reservedQty:5,shortageQty:0}]});return true;
+ };
+ const result=await f.sync();assert.equal(result.reservedQty,5);
+ assert.equal(reads.length,2);assert.ok(reads.every(options=>options.source==='server'));
+ assert.equal(f.controls.selfCalls,1);
+});
+test('server checkpoint unavailable rejects instead of using cached completion',async()=>{
+ const f=fixture();let calls=0;
+ f.c.orderReservationBackendEnabled=()=>true;f.c.commitNewOrderReservationPreview=async()=>{calls++;return true;};
+ f.controls.readOrder=options=>{if(options?.source==='server')throw Error('server unavailable');
+  return {exists:true,data:()=>({...f.order(),inventoryReservationStatus:'completed'})};};
+ await assert.rejects(f.sync(),/server unavailable/);assert.equal(calls,0);assert.equal(f.controls.selfCalls,0);
 });
